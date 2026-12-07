@@ -1,255 +1,646 @@
-import { useState } from 'react';
-import { GoogleGenerativeAI, SchemaType } from '@google/generative-ai';
-
-// AI解析用の型定義
-interface MealAnalysisResult {
-  mealName: string;
-  calories: number;
-  protein: number;
-  fat: number;
-  carbs: number;
-  description?: string;
-}
-
-// 登録された食事記録の型定義
-interface MealRecord {
-  id: string;
-  mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack';
-  mealName: string;
-  calories: number;
-  protein: number;
-  fat: number;
-  carbs: number;
-  description?: string;
-  createdAt: string;
-}
-
-// システムプロンプト（時間帯・文脈による数値変動を完全遮断）
-const SYSTEM_INSTRUCTION = `
-あなたはプロの管理栄養士です。
-ユーザーから渡された料理・食事内容テキストのみを元に、客観的な標準1人前のカロリーとPFC（タンパク質・脂質・炭水化物）を算出してください。
-
-【絶対ルール】
-1. 時間帯（朝食、昼食、夕食、間食、夜食など）や摂取タイミングの文脈は一切考慮しないでください。
-2. 同じ料理・食事内容のテキストに対しては、いつ・どのタイミングで入力されたとしても、必ず毎回【完全に同一の数値】を出力してください。
-3. 一般的な標準1人前（例: 生姜焼き定食なら豚ロース肉・キャベツ・ご飯普通盛り・味噌汁等）を基準とし、一貫性のある数値を返してください。
-`;
-
-// レスポンスのJSON構造定義
-const mealAnalysisSchema = {
-  type: SchemaType.OBJECT,
-  properties: {
-    mealName: {
-      type: SchemaType.STRING,
-      description: "標準的な料理名",
-    },
-    calories: {
-      type: SchemaType.NUMBER,
-      description: "総カロリー (kcal)",
-    },
-    protein: {
-      type: SchemaType.NUMBER,
-      description: "タンパク質 (g)",
-    },
-    fat: {
-      type: SchemaType.NUMBER,
-      description: "脂質 (g)",
-    },
-    carbs: {
-      type: SchemaType.NUMBER,
-      description: "炭水化物 (g)",
-    },
-    description: {
-      type: SchemaType.STRING,
-      description: "内訳や成分の簡潔な補足説明",
-    },
-  },
-  required: ["mealName", "calories", "protein", "fat", "carbs"],
-};
+import { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  UserRole,
+  PatientTab,
+  StaffTab,
+  Patient,
+  MealRecord,
+  InBodyRecord,
+  WeeklyGoal,
+  BodyMeasurement,
+  Consultation,
+} from './src/types';
+import { dataService } from './src/services/dataService';
+import { Header } from './src/components/layout/Header';
+import { BottomNav } from './src/components/layout/BottomNav';
+import { PatientHome } from './src/components/patient/PatientHome';
+import { PatientMeal } from './src/components/patient/PatientMeal';
+import { PatientGoal } from './src/components/patient/PatientGoal';
+import { PatientConsultation } from './src/components/patient/PatientConsultation';
+import { PatientSettings } from './src/components/patient/PatientSettings';
+import { StaffDashboard } from './src/components/staff/StaffDashboard';
+import { StaffPatients } from './src/components/staff/StaffPatients';
+import { StaffPatientDetail } from './src/components/staff/StaffPatientDetail';
+import { StaffPendingReviews } from './src/components/staff/StaffPendingReviews';
+import { StaffLogin } from './src/components/staff/StaffLogin';
+import { authService, StaffUser } from './src/services/authService';
+import { User } from 'lucide-react';
 
 export default function App() {
-  const [mealType, setMealType] = useState<'breakfast' | 'lunch' | 'dinner' | 'snack'>('breakfast');
-  const [inputText, setInputText] = useState('');
+  // ロール（スタッフ専用アプリのため 'staff' を初期値とし、認証完了後のみ操作可能）
+  const [currentRole, setCurrentRole] = useState<UserRole>('staff');
+
+  // スタッフ認証ステート
+  const [staffUser, setStaffUser] = useState<StaffUser | null>(null);
+  const [isAuthChecking, setIsAuthChecking] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // 認証初期化完了Ref・現在のユーザーRef（二重実行・遅延レースコンディション防止）
+  const authInitializedRef = useRef<boolean>(false);
+  const currentStaffUserRef = useRef<StaffUser | null>(null);
+  currentStaffUserRef.current = staffUser;
+
+  // タブステート（メインメニューは「患者一覧」のみ）
+  const [patientTab, setPatientTab] = useState<PatientTab>('home');
+  const [staffTab, setStaffTab] = useState<StaffTab>('patients');
+
+  // データステート
+  const [patients, setPatients] = useState<Patient[]>([]);
+  const [activePatient, setActivePatient] = useState<Patient | null>(null);
+  const activePatientRef = useRef<Patient | null>(null);
+  activePatientRef.current = activePatient;
+  const selectionSequenceRef = useRef<number>(0);
+
+  const [meals, setMeals] = useState<MealRecord[]>([]);
+  const [inBodyRecords, setInBodyRecords] = useState<InBodyRecord[]>([]);
+  const [weeklyGoals, setWeeklyGoals] = useState<WeeklyGoal[]>([]);
+  const [bodyMeasurements, setBodyMeasurements] = useState<BodyMeasurement[]>([]);
+  const [consultations, setConsultations] = useState<Consultation[]>([]);
+  const [pendingMeals, setPendingMeals] = useState<MealRecord[]>([]);
+  const [unreadConsultations, setUnreadConsultations] = useState<Consultation[]>([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [records, setRecords] = useState<MealRecord[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [isPatientRecordsLoading, setIsPatientRecordsLoading] = useState(false);
 
-  // 食事分析の実行ハンドラー
-  const handleAnalyzeAndAdd = async () => {
-    if (!inputText.trim()) return;
+  // 全患者関連Stateの完全初期化（未認証時・ログアウト時用）
+  const clearAllPatientStates = useCallback(() => {
+    // 進行中のすべての非同期処理を即座に破棄（シーケンス加算）
+    selectionSequenceRef.current += 1;
+    setActivePatient(null);
+    activePatientRef.current = null;
+    setPatients([]);
+    setMeals([]);
+    setInBodyRecords([]);
+    setWeeklyGoals([]);
+    setBodyMeasurements([]);
+    setConsultations([]);
+    setPendingMeals([]);
+    setUnreadConsultations([]);
+    setIsLoading(false);
+    setIsPatientRecordsLoading(false);
+  }, []);
 
+  // 全体データ読み込み（認証・権限確認済みスタッフのみ実行可能）
+  const loadData = useCallback(async (forcedStaff?: StaffUser | null) => {
+    const effectiveStaff = forcedStaff !== undefined ? forcedStaff : currentStaffUserRef.current;
+
+    // 認証確認ができていない場合は患者データを一切取得せずクリア
+    if (!effectiveStaff || !effectiveStaff.id) {
+      clearAllPatientStates();
+      return;
+    }
+
+    // 読み込みシーケンス番号を進め、古い非同期レスポンスの反映を防止
+    selectionSequenceRef.current += 1;
+    const currentSeq = selectionSequenceRef.current;
     setIsLoading(true);
-    setError(null);
 
     try {
-      const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-      if (!apiKey) {
-        throw new Error('VITE_GEMINI_API_KEY が設定されていません。');
+      const patientList = await dataService.getPatients();
+
+      // 取得中にログアウトまたはユーザー変更があった場合は破棄
+      if (
+        !currentStaffUserRef.current ||
+        currentStaffUserRef.current.id !== effectiveStaff.id ||
+        currentSeq !== selectionSequenceRef.current
+      ) {
+        console.warn('[loadData] 破棄: レスポンス到着前にセッション変更または再選択が行われました');
+        return;
       }
 
-      // 入力文字列の整形（時間帯や区分の表記があれば徹底排除）
-      const cleanedInput = inputText
-        .replace(/^(朝食|昼食|夕食|夜食|間食|朝|昼|夜)[:：\s]*/g, '')
-        .trim();
+      setPatients(patientList);
 
-      const genAI = new GoogleGenerativeAI(apiKey);
-      const model = genAI.getGenerativeModel({
-        model: 'gemini-1.5-flash',
-        systemInstruction: SYSTEM_INSTRUCTION,
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: mealAnalysisSchema,
-          temperature: 0.0, // 完全固定（ランダム性を完全排除）
-        },
-      });
+      if (patientList.length === 0) {
+        setActivePatient(null);
+        activePatientRef.current = null;
+        setMeals([]);
+        setInBodyRecords([]);
+        setWeeklyGoals([]);
+        setBodyMeasurements([]);
+        setConsultations([]);
+        setPendingMeals([]);
+        setUnreadConsultations([]);
+        return;
+      }
 
-      // AIへ送るプロンプトには料理名のみを渡す
-      const userPrompt = `料理名: ${cleanedInput}`;
+      // 現在選択中の患者IDを維持。見つからなければ先頭患者を同期的に算出
+      const currentSelectedId = activePatientRef.current?.id;
+      const targetPatient =
+        (currentSelectedId ? patientList.find((p) => p.id === currentSelectedId) : undefined) ||
+        patientList[0];
 
-      const result = await model.generateContent(userPrompt);
-      const responseText = result.response.text();
-      const parsedData: MealAnalysisResult = JSON.parse(responseText);
+      // 前患者と異なる場合は即座にレコードをクリア
+      if (!activePatientRef.current || activePatientRef.current.id !== targetPatient.id) {
+        setMeals([]);
+        setInBodyRecords([]);
+        setWeeklyGoals([]);
+        setBodyMeasurements([]);
+        setConsultations([]);
+      }
 
-      // レコードとして保存
-      const newRecord: MealRecord = {
-        id: Date.now().toString(),
-        mealType,
-        mealName: parsedData.mealName || cleanedInput,
-        calories: Math.round(parsedData.calories),
-        protein: Math.round(parsedData.protein * 10) / 10,
-        fat: Math.round(parsedData.fat * 10) / 10,
-        carbs: Math.round(parsedData.carbs * 10) / 10,
-        description: parsedData.description,
-        createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
+      setActivePatient(targetPatient);
+      activePatientRef.current = targetPatient;
 
-      setRecords((prev) => [newRecord, ...prev]);
-      setInputText('');
-    } catch (err: any) {
-      console.error(err);
-      setError(err.message || 'AI分析中にエラーが発生しました。');
+      if (targetPatient) {
+        selectionSequenceRef.current += 1;
+        const recordSeq = selectionSequenceRef.current;
+        setIsPatientRecordsLoading(true);
+
+        const [
+          mealList,
+          inbodyList,
+          wGoals,
+          measurements,
+          chatList,
+          pending,
+        ] = await Promise.all([
+          dataService.getMealRecords(targetPatient.id),
+          dataService.getInBodyRecords(targetPatient.id),
+          dataService.getWeeklyGoals(targetPatient.id),
+          dataService.getBodyMeasurements(targetPatient.id),
+          dataService.getConsultations(targetPatient.id),
+          dataService.getPendingReviews(),
+        ]);
+
+        if (
+          currentStaffUserRef.current?.id === effectiveStaff.id &&
+          recordSeq === selectionSequenceRef.current &&
+          activePatientRef.current?.id === targetPatient.id
+        ) {
+          setMeals(mealList.filter((m) => m.patientId === targetPatient.id));
+          setInBodyRecords(inbodyList.filter((r) => r.patientId === targetPatient.id));
+          setWeeklyGoals(wGoals.filter((g) => g.patientId === targetPatient.id));
+          setBodyMeasurements(measurements.filter((b) => b.patientId === targetPatient.id));
+          setConsultations(chatList.filter((c) => c.patientId === targetPatient.id));
+          setPendingMeals(pending.pendingMeals);
+          setUnreadConsultations(pending.unreadConsultations || []);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load diet app data:', err);
     } finally {
       setIsLoading(false);
+      setIsPatientRecordsLoading(false);
+    }
+  }, [clearAllPatientStates]);
+
+  // スタッフ認証の初期化および監視（二重実行防止・認証先行フロー）
+  useEffect(() => {
+    let isMounted = true;
+
+    const initAuthAndData = async () => {
+      try {
+        const user = await authService.getCurrentStaffUser();
+        if (!isMounted) return;
+
+        setStaffUser(user);
+        currentStaffUserRef.current = user;
+
+        if (user) {
+          // 有効なスタッフ権限（admin, staff, view_only）が確認できた場合のみ読み込み
+          await loadData(user);
+        } else {
+          // 未認証または権限なしの場合は患者データをクリア
+          clearAllPatientStates();
+        }
+      } catch (err: any) {
+        console.error('[initAuth] スタッフ認証確認エラー:', err);
+        if (isMounted) setAuthError(err?.message || '認証情報の確認中にエラーが発生しました。');
+      } finally {
+        if (isMounted) {
+          setIsAuthChecking(false);
+          authInitializedRef.current = true;
+        }
+      }
+    };
+
+    // タイムアウト保護（ネットワーク遅延時でも最大3秒で認証確認中画面を解除）
+    const safetyTimeout = setTimeout(() => {
+      if (isMounted && !authInitializedRef.current) {
+        console.warn('[initAuth] 認証初期化タイムアウト（安全フォールバック発動）');
+        setIsAuthChecking(false);
+        authInitializedRef.current = true;
+      }
+    }, 3000);
+
+    initAuthAndData();
+
+    // 認証状態の変更リスナー
+    const unsubscribe = authService.onAuthStateChange(async (user) => {
+      if (!isMounted) return;
+
+      // 初期化実行中のイベントによる二重実行を防止
+      if (!authInitializedRef.current) {
+        return;
+      }
+
+      const prevUser = currentStaffUserRef.current;
+      setStaffUser(user);
+      currentStaffUserRef.current = user;
+
+      if (user) {
+        // ユーザーまたはロールが切り替わった場合のみ再読み込み
+        if (!prevUser || prevUser.id !== user.id || prevUser.role !== user.role) {
+          await loadData(user);
+        }
+      } else {
+        // ログアウト時は即座に患者データを破棄
+        clearAllPatientStates();
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      clearTimeout(safetyTimeout);
+      unsubscribe();
+    };
+  }, [loadData, clearAllPatientStates]);
+
+  // スタッフログアウト（セッション終了・State完全消去・進行中非同期処理の確実な遮断）
+  const handleStaffSignOut = async () => {
+    await authService.signOut();
+    currentStaffUserRef.current = null;
+    setStaffUser(null);
+    setCurrentRole('staff');
+    clearAllPatientStates();
+  };
+
+  // 患者個別削除ハンドラー（patient-001保護・関連データのみ安全削除）
+  const handleDeletePatient = async (patientId: string) => {
+    await dataService.deletePatient(patientId);
+    setStaffTab('patients');
+    await loadData();
+  };
+
+  // 患者選択ハンドラー（選択患者の各種レコードも即時非同期読み込み・データ取り違え完全防止）
+  const handleSelectPatient = async (patientId: string) => {
+    const found = patients.find((p) => p.id === patientId);
+    if (!found) return;
+
+    // 1. 同期的に選択シーケンス番号を進め、過去の遅延レスポンスによる上書き（レースコンディション）を防止
+    selectionSequenceRef.current += 1;
+    const currentSeq = selectionSequenceRef.current;
+
+    // 2. 前患者のレコードStateを即座にリセット（前患者データの画面残留・取り違えを完全防止）
+    setMeals([]);
+    setInBodyRecords([]);
+    setWeeklyGoals([]);
+    setBodyMeasurements([]);
+    setConsultations([]);
+    setIsPatientRecordsLoading(true);
+
+    // 3. activePatient を更新
+    setActivePatient(found);
+    activePatientRef.current = found;
+
+    try {
+      const [mealList, inbodyList, wGoals, measurements, chatList] = await Promise.all([
+        dataService.getMealRecords(found.id),
+        dataService.getInBodyRecords(found.id),
+        dataService.getWeeklyGoals(found.id),
+        dataService.getBodyMeasurements(found.id),
+        dataService.getConsultations(found.id),
+      ]);
+
+      // 4. レースコンディション検証: リクエスト完了時に別の患者が選択されていないか厳密検証
+      if (currentSeq !== selectionSequenceRef.current || activePatientRef.current?.id !== found.id) {
+        console.warn(`[handleSelectPatient] 破棄: 患者 ${found.id} のレスポンス受信前に別の患者選択が行われました`);
+        return;
+      }
+
+      // 5. 防御的フィルタリング（万一データに別患者IDが含まれていた場合の防波堤）
+      setMeals(mealList.filter((m) => m.patientId === found.id));
+      setInBodyRecords(inbodyList.filter((r) => r.patientId === found.id));
+      setWeeklyGoals(wGoals.filter((g) => g.patientId === found.id));
+      setBodyMeasurements(measurements.filter((b) => b.patientId === found.id));
+      setConsultations(chatList.filter((c) => c.patientId === found.id));
+    } catch (err) {
+      console.error('Failed to load patient records on select:', err);
+      // エラー発生時も前患者データ残留を許さず、安全な空状態を維持
+      if (currentSeq === selectionSequenceRef.current) {
+        setMeals([]);
+        setInBodyRecords([]);
+        setWeeklyGoals([]);
+        setBodyMeasurements([]);
+        setConsultations([]);
+      }
+    } finally {
+      if (currentSeq === selectionSequenceRef.current) {
+        setIsPatientRecordsLoading(false);
+      }
     }
   };
 
-  // 1日の合計値計算
-  const totals = records.reduce(
-    (acc, cur) => ({
-      calories: acc.calories + cur.calories,
-      protein: acc.protein + cur.protein,
-      fat: acc.fat + cur.fat,
-      carbs: acc.carbs + cur.carbs,
-    }),
-    { calories: 0, protein: 0, fat: 0, carbs: 0 }
-  );
-
-  const getMealTypeLabel = (type: string) => {
-    switch (type) {
-      case 'breakfast': return '朝食';
-      case 'lunch': return '昼食';
-      case 'dinner': return '夕食';
-      case 'snack': return '間食';
-      default: return type;
+  // 食事リスト更新
+  const handleMealsUpdated = async () => {
+    const currentId = activePatientRef.current?.id;
+    if (!currentId) return;
+    try {
+      const [mealList, pending] = await Promise.all([
+        dataService.getMealRecords(currentId),
+        dataService.getPendingReviews(),
+      ]);
+      if (activePatientRef.current?.id === currentId) {
+        setMeals(mealList.filter((m) => m.patientId === currentId));
+        setPendingMeals(pending.pendingMeals);
+        setUnreadConsultations(pending.unreadConsultations || []);
+      }
+    } catch (err) {
+      console.error('Failed to update meals:', err);
     }
   };
+
+  // InBodyリスト更新
+  const handleInBodyRecordsUpdated = async () => {
+    const currentId = activePatientRef.current?.id;
+    if (!currentId) return;
+    try {
+      const [inbodyList, freshPatient] = await Promise.all([
+        dataService.getInBodyRecords(currentId),
+        dataService.getPatientById(currentId),
+      ]);
+      if (activePatientRef.current?.id === currentId) {
+        setInBodyRecords(inbodyList.filter((r) => r.patientId === currentId));
+        if (freshPatient) {
+          setActivePatient(freshPatient);
+          activePatientRef.current = freshPatient;
+        }
+      }
+    } catch (err) {
+      console.error('Failed to update InBody records:', err);
+    }
+  };
+
+  // スタッフによるInBody新規追加
+  const handleAddInBodyRecord = async (
+    record: Omit<InBodyRecord, 'id' | 'editHistory'>
+  ) => {
+    await dataService.addInBodyRecord(record);
+    await handleInBodyRecordsUpdated();
+  };
+
+  // スタッフによるInBody修正更新
+  const handleUpdateInBodyRecord = async (
+    id: string,
+    updatedFields: Partial<InBodyRecord>,
+    reason: string
+  ) => {
+    await dataService.updateInBodyRecord(id, updatedFields, '院長 桜井', reason);
+    await handleInBodyRecordsUpdated();
+  };
+
+  // スタッフによるInBody削除
+  const handleDeleteInBodyRecord = async (id: string) => {
+    await dataService.deleteInBodyRecord(id);
+    await handleInBodyRecordsUpdated();
+  };
+
+  // チャット更新
+  const handleConsultationsUpdated = async () => {
+    const currentId = activePatientRef.current?.id;
+    if (!currentId) return;
+    try {
+      const [chatList, pending] = await Promise.all([
+        dataService.getConsultations(currentId),
+        dataService.getPendingReviews(),
+      ]);
+      if (activePatientRef.current?.id === currentId) {
+        setConsultations(chatList.filter((c) => c.patientId === currentId));
+        setUnreadConsultations(pending.unreadConsultations || []);
+      }
+    } catch (err) {
+      console.error('Failed to update consultations:', err);
+    }
+  };
+
+  // スタッフによる食事確定
+  const handleConfirmMeal = async (mealId: string) => {
+    await dataService.confirmMealRecord(mealId, '院長 桜井');
+    await handleMealsUpdated();
+  };
+
+  // スタッフによる食事修正確定
+  const handleCorrectMeal = async (
+    mealId: string,
+    correctedData: Partial<MealRecord>,
+    reason: string
+  ) => {
+    await dataService.correctMealRecord(mealId, correctedData, reason, '院長 桜井');
+    await handleMealsUpdated();
+  };
+
+  // スタッフによる食事記録削除
+  const handleDeleteMeal = async (mealId: string) => {
+    await dataService.deleteMealRecord(mealId);
+    await handleMealsUpdated();
+  };
+
+  // 1. 認証確認中（患者情報は一切取得・表示せず安全な認証確認中シェルを表示）
+  if (isAuthChecking) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="text-center space-y-3">
+          <div className="w-9 h-9 border-3 border-rose-500 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-xs font-bold text-slate-700">
+            サクラ整骨院 4ヶ月ダイエット指導アプリ
+          </p>
+          <p className="text-[11px] text-slate-500">
+            スタッフ認証状態を確認中...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. 未ログイン・権限未確認・認証エラー時
+  // 患者情報は一切読み込まず、未ログイン用スタッフ認証画面を表示（情報露出ゼロ保証）
+  if (!staffUser) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex flex-col text-slate-900 font-sans selection:bg-rose-200">
+        <div className="max-w-md w-full mx-auto min-h-screen bg-slate-50 flex flex-col relative shadow-md">
+          {/* 未ログイン用ヘッダー（患者情報・患者切り替えボタンなし） */}
+          <header className="bg-white border-b border-slate-200 sticky top-0 z-40 shadow-2xs">
+            <div className="px-4 py-3 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-rose-500 to-rose-600 flex items-center justify-center text-white shadow-xs">
+                  <User className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-[11px] font-bold text-rose-600 leading-tight">
+                    サクラ整骨院
+                  </div>
+                  <div className="text-xs font-semibold text-slate-800 leading-tight">
+                    4ヶ月ダイエット指導（スタッフ専用）
+                  </div>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <main className="flex-1 px-4 pt-4">
+            {authError && (
+              <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
+                <span>{authError}</span>
+              </div>
+            )}
+            <StaffLogin
+              onLoginSuccess={async (user) => {
+                setAuthError(null);
+                setStaffUser(user);
+                currentStaffUserRef.current = user;
+                await loadData(user);
+              }}
+              onCancel={() => {
+                // スタッフ専用のため未ログイン時はログイン画面にとどまる
+                setAuthError(null);
+              }}
+            />
+          </main>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. 認証済みスタッフのデータ読み込み中
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="text-center space-y-3">
+          <div className="w-8 h-8 border-3 border-rose-500 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-xs font-semibold text-slate-700">
+            サクラ整骨院 4ヶ月ダイエット指導アプリを起動中...
+          </p>
+          <p className="text-[11px] text-slate-400">
+            患者カルテおよび記録データを準備しています
+          </p>
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => setIsLoading(false)}
+              className="text-[11px] text-slate-500 hover:text-slate-800 underline px-3 py-1 rounded-lg bg-white border border-slate-200 shadow-2xs cursor-pointer"
+            >
+              読み込みを完了して画面を表示
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // データ取り違え防止の多重防御（アクティブ患者IDと一致するデータのみを厳密抽出）
+  const currentPatientMeals = activePatient
+    ? meals.filter((m) => m.patientId === activePatient.id)
+    : [];
+  const currentPatientInBody = activePatient
+    ? inBodyRecords.filter((r) => r.patientId === activePatient.id)
+    : [];
+  const currentPatientWeeklyGoals = activePatient
+    ? weeklyGoals.filter((g) => g.patientId === activePatient.id)
+    : [];
+  const currentPatientMeasurements = activePatient
+    ? bodyMeasurements.filter((b) => b.patientId === activePatient.id)
+    : [];
+  const currentPatientConsultations = activePatient
+    ? consultations.filter((c) => c.patientId === activePatient.id)
+    : [];
+  const latestMeasurement =
+    currentPatientMeasurements[currentPatientMeasurements.length - 1];
 
   return (
-    <div style={{ maxWidth: '800px', margin: '0 auto', padding: '20px', fontFamily: 'sans-serif' }}>
-      <h1 style={{ fontSize: '24px', fontWeight: 'bold', marginBottom: '20px' }}>
-        食事栄養アナライザー（スタッフ専用）
-      </h1>
-
-      {/* 入力フォーム */}
-      <div style={{ backgroundColor: '#f5f5f5', padding: '20px', borderRadius: '8px', marginBottom: '20px' }}>
-        <div style={{ marginBottom: '15px' }}>
-          <label style={{ fontWeight: 'bold', marginRight: '10px' }}>区分:</label>
-          <select
-            value={mealType}
-            onChange={(e) => setMealType(e.target.value as any)}
-            style={{ padding: '8px', borderRadius: '4px', border: '1px solid #ccc' }}
-          >
-            <option value="breakfast">朝食</option>
-            <option value="lunch">昼食</option>
-            <option value="dinner">夕食</option>
-            <option value="snack">間食</option>
-          </select>
-        </div>
-
-        <div style={{ marginBottom: '15px' }}>
-          <label style={{ fontWeight: 'bold', display: 'block', marginBottom: '5px' }}>食事内容:</label>
-          <input
-            type="text"
-            placeholder="例: 生姜焼き定食"
-            value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            style={{ width: '100%', padding: '10px', borderRadius: '4px', border: '1px solid #ccc', boxSizing: 'border-box' }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !isLoading) handleAnalyzeAndAdd();
-            }}
-          />
-        </div>
-
-        <button
-          onClick={handleAnalyzeAndAdd}
-          disabled={isLoading || !inputText.trim()}
-          style={{
-            backgroundColor: isLoading ? '#ccc' : '#0070f3',
-            color: '#fff',
-            padding: '10px 20px',
-            border: 'none',
-            borderRadius: '4px',
-            cursor: isLoading ? 'not-allowed' : 'pointer',
-            fontWeight: 'bold',
+    <div className="min-h-screen bg-slate-100 flex flex-col text-slate-900 font-sans selection:bg-rose-200">
+      {/* モバイル中央シェル */}
+      <div className="max-w-md w-full mx-auto min-h-screen bg-slate-50 flex flex-col relative shadow-md">
+        {/* ヘッダー（スタッフ専用・ロール切替非表示） */}
+        <Header
+          currentRole="staff"
+          onRoleChange={() => {
+            setCurrentRole('staff');
           }}
-        >
-          {isLoading ? 'AI解析中...' : 'AI分析して記録追加'}
-        </button>
+          patientName={activePatient ? `${activePatient.name} 様` : 'カルテ未選択'}
+          pendingCount={pendingMeals.length + unreadConsultations.length}
+          staffUser={staffUser}
+          onSignOut={handleStaffSignOut}
+        />
 
-        {error && <p style={{ color: 'red', marginTop: '10px' }}>{error}</p>}
-      </div>
-
-      {/* 当日の合計PFC表示 */}
-      <div style={{ backgroundColor: '#e6f7ff', border: '1px solid #91d5ff', padding: '15px', borderRadius: '8px', marginBottom: '20px' }}>
-        <h2 style={{ fontSize: '18px', fontWeight: 'bold', margin: '0 0 10px 0' }}>本日の合計</h2>
-        <div style={{ display: 'flex', gap: '20px', flexWrap: 'wrap' }}>
-          <div><strong>カロリー:</strong> {Math.round(totals.calories)} kcal</div>
-          <div><strong>P (タンパク質):</strong> {Math.round(totals.protein * 10) / 10} g</div>
-          <div><strong>F (脂質):</strong> {Math.round(totals.fat * 10) / 10} g</div>
-          <div><strong>C (炭水化物):</strong> {Math.round(totals.carbs * 10) / 10} g</div>
-        </div>
-      </div>
-
-      {/* 記録リスト */}
-      <div>
-        <h2 style={{ fontSize: '18px', fontWeight: 'bold', marginBottom: '10px' }}>記録一覧</h2>
-        {records.length === 0 ? (
-          <p style={{ color: '#888' }}>まだ記録はありません。</p>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {records.map((rec) => (
-              <div key={rec.id} style={{ border: '1px solid #ddd', padding: '15px', borderRadius: '6px', backgroundColor: '#fff' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
-                  <span style={{ fontWeight: 'bold', color: '#0070f3' }}>
-                    [{getMealTypeLabel(rec.mealType)}] {rec.mealName}
-                  </span>
-                  <span style={{ color: '#888', fontSize: '12px' }}>{rec.createdAt}</span>
+        {/* メインコンテンツ領域（スタッフ専用画面のみ表示。患者画面・ダッシュボード・確認待ちは非表示で既存コード・データは保持） */}
+        <main className="flex-1 px-4 pt-4">
+          {staffTab === 'patient_detail' ? (
+            activePatient ? (
+              isPatientRecordsLoading ? (
+                <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center space-y-3 mt-6 shadow-xs animate-pulse">
+                  <div className="w-8 h-8 border-3 border-rose-500 border-t-transparent rounded-full animate-spin mx-auto" />
+                  <h3 className="text-sm font-bold text-slate-800">
+                    {activePatient.name} 様のカルテデータを照合・読み込み中...
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    食事・InBody・目標データの取り違え防止チェックを実施しています
+                  </p>
                 </div>
-                <div style={{ fontSize: '14px', marginBottom: '5px' }}>
-                  <strong>カロリー:</strong> {rec.calories} kcal | 
-                  <strong> P:</strong> {rec.protein}g | 
-                  <strong> F:</strong> {rec.fat}g | 
-                  <strong> C:</strong> {rec.carbs}g
+              ) : (
+                <StaffPatientDetail
+                  patient={activePatient}
+                  inBodyRecords={currentPatientInBody}
+                  meals={currentPatientMeals}
+                  weeklyGoals={currentPatientWeeklyGoals}
+                  onConfirmMeal={handleConfirmMeal}
+                  onCorrectMeal={handleCorrectMeal}
+                  onDeleteMeal={handleDeleteMeal}
+                  onAddInBodyRecord={handleAddInBodyRecord}
+                  onUpdateInBodyRecord={handleUpdateInBodyRecord}
+                  onDeleteInBodyRecord={handleDeleteInBodyRecord}
+                  onDeletePatient={handleDeletePatient}
+                  onBackToPatients={() => setStaffTab('patients')}
+                  onPatientUpdated={async (updatedPatient) => {
+                    setActivePatient(updatedPatient);
+                    activePatientRef.current = updatedPatient;
+                    await loadData();
+                  }}
+                  onMealsUpdated={handleMealsUpdated}
+                  consultations={currentPatientConsultations}
+                  onConsultationsUpdated={handleConsultationsUpdated}
+                />
+              )
+            ) : (
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 text-center space-y-3 mt-6 shadow-xs">
+                <div className="w-12 h-12 bg-slate-100 text-slate-500 rounded-full flex items-center justify-center mx-auto font-bold text-lg">
+                  <User className="w-6 h-6" />
                 </div>
-                {rec.description && (
-                  <div style={{ fontSize: '12px', color: '#666', marginTop: '4px' }}>
-                    {rec.description}
-                  </div>
-                )}
+                <h3 className="text-sm font-bold text-slate-800">
+                  患者カルテが選択されていません
+                </h3>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  カルテ詳細を表示するには、患者一覧から患者を選択してください。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setStaffTab('patients')}
+                  className="mt-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"
+                >
+                  患者一覧を開く
+                </button>
               </div>
-            ))}
-          </div>
-        )}
+            )
+          ) : (
+            <StaffPatients
+              patients={patients}
+              pendingMeals={pendingMeals}
+              onSelectPatient={handleSelectPatient}
+              onNavigateStaffTab={(tab) => setStaffTab(tab)}
+              onRefreshPatients={loadData}
+              onDeletePatient={handleDeletePatient}
+            />
+          )}
+        </main>
+
+        {/* ボトムナビゲーション */}
+        <BottomNav
+          currentRole={currentRole}
+          isStaffAuthenticated={Boolean(staffUser)}
+          patientTab={patientTab}
+          onPatientTabChange={(tab) => setPatientTab(tab)}
+          staffTab={staffTab}
+          onStaffTabChange={(tab) => setStaffTab(tab)}
+          pendingCount={pendingMeals.length}
+        />
       </div>
     </div>
   );

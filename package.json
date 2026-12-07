@@ -4,20 +4,32 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "tsx server.ts",
     "build": "vite build",
-    "preview": "vite preview"
+    "start": "tsx server.ts",
+    "preview": "vite preview",
+    "lint": "tsc --noEmit",
+    "test:step54": "tsx tests/run-step54-tests.ts",
+    "test:step71": "tsx tests/run-step71-tests.ts",
+    "test:inbody": "tsx tests/run-inbody-goal-progress-tests.ts",
+    "test:workflow": "tsx tests/run-staff-workflow-integration-tests.ts"
   },
   "dependencies": {
+    "@google/genai": "^2.25.0",
+    "@supabase/supabase-js": "^2.117.2",
+    "express": "^5.2.1",
     "lucide-react": "^0.344.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.3",
     "@types/react": "^18.2.66",
     "@types/react-dom": "^18.2.22",
     "@vitejs/plugin-react": "^4.2.1",
+    "tsx": "^4.23.15",
     "typescript": "^5.2.2",
     "vite": "^5.1.6"
   }

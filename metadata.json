@@ -1,0 +1,8 @@
+{
+  "name": "サクラ整骨院 - 食事＆PFCバランス管理",
+  "description": "サクラ整骨院スタッフ専用の食事＆PFCバランス管理・栄養アナライザーツール",
+  "permissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
