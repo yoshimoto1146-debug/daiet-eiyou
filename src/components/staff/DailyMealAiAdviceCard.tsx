@@ -196,7 +196,7 @@ export const DailyMealAiAdviceCard: React.FC<DailyMealAiAdviceCardProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              目標カロリー（目標体重×34または確定目標）を基準に、{selectedDateStr} の確定済み食事から①〜⑨の順で評価・LINE用アドバイスを作成します
+              ロジカルダイエットの目標カロリーを基準に、{selectedDateStr} の確定済み食事から食事量調整を中心とした評価・LINE用アドバイスを作成します
             </p>
           </div>
         </div>
@@ -662,7 +662,7 @@ export const DailyMealAiAdviceCard: React.FC<DailyMealAiAdviceCardProps> = ({
           毎日のAI食事アドバイスご利用上の注意
         </p>
         <p className="leading-relaxed">
-          ・評価優先順位：1.1日の総摂取カロリー → 2.食事全体の量 → 3.脂質 → 4.炭水化物 → 5.栄養バランス → 6.継続性。未入力時間帯は0kcal扱いせず途中経過として評価します。本人に送信する前にスタッフが内容をご確認ください。
+          ・評価優先順位：1.1日の総摂取カロリー → 2.食事全体の量 → 3.脂質 → 4.炭水化物 → 5.栄養バランス → 6.継続性（タンパク質増加やPFC中心の指導は行いません）。未入力時間帯は0kcal扱いせず途中経過として評価します。本人に送信する前にスタッフが内容をご確認ください。
         </p>
       </div>
     </div>

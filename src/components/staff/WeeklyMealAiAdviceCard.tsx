@@ -244,7 +244,7 @@ export const WeeklyMealAiAdviceCard: React.FC<WeeklyMealAiAdviceCardProps> = ({
               </p>
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 確定平均カロリー（{calorieAnalysis.formattedAverageCalories}）や目標カロリーとの差、記録継続日数の客観的事実に基づき、
-                患者様が前向きに取り組める丁寧な文章（ねぎらい、良かった点、改善の具体的工夫、応援メッセージ）を作成します。
+                目標カロリーに対する食事量の調整を中心とした丁寧な文章（ねぎらい、良かった点、食事量の工夫、応援メッセージ）を作成します。
               </p>
             </div>
           </div>
