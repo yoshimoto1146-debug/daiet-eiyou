@@ -1,4 +1,4 @@
-import { getSupabaseClient, isSupabaseConfigured, supabase } from '../lib/supabase';
+import { getSupabaseClient, getSupabaseEnv, isSupabaseConfigured, supabase } from '../lib/supabase';
 
 export interface StaffUser {
   id: string;
@@ -8,6 +8,7 @@ export interface StaffUser {
 }
 
 const LOCAL_STAFF_SESSION_KEY = 'sakura_staff_auth_session';
+const REMEMBERED_STAFF_LOGIN_KEY = 'sakura_staff_login_account';
 const memoryAuthStore: Record<string, string> = {};
 
 function readAuthSession(): StaffUser | null {
@@ -43,6 +44,29 @@ function removeAuthSession(): void {
   } catch {}
 }
 
+export function getRememberedStaffLoginId(): string {
+  if (typeof window === 'undefined') {
+    return memoryAuthStore[REMEMBERED_STAFF_LOGIN_KEY] || '';
+  }
+  try {
+    return window.localStorage.getItem(REMEMBERED_STAFF_LOGIN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveRememberedStaffLoginId(accountId: string): void {
+  const trimmed = String(accountId || '').trim();
+  if (!trimmed) return;
+  if (typeof window === 'undefined') {
+    memoryAuthStore[REMEMBERED_STAFF_LOGIN_KEY] = trimmed;
+    return;
+  }
+  try {
+    window.localStorage.setItem(REMEMBERED_STAFF_LOGIN_KEY, trimmed);
+  } catch {}
+}
+
 /**
  * Supabase Auth エラーメッセージを親しみやすい日本語に変換
  */
@@ -50,11 +74,14 @@ function formatAuthErrorMessage(error: any): string {
   if (!error) return '認証エラーが発生しました。';
   const msg = error.message || String(error);
 
+  if (msg.includes('Invalid path specified in request URL')) {
+    return 'SupabaseのURL設定に余分なパスが含まれている可能性があります（Project Settings > API の https://〇〇〇.supabase.co をご確認ください）。';
+  }
   if (msg.includes('Invalid login credentials') || msg.includes('invalid_grant')) {
-    return 'メールアドレスまたはパスワードが正しくありません。';
+    return 'スタッフIDまたはパスワードが正しくありません。';
   }
   if (msg.includes('Email not confirmed')) {
-    return 'メールアドレスの確認が完了していません。Supabaseからの確認メールをご確認ください。';
+    return 'アカウントのメール確認が完了していません。Supabase側のアカウント設定をご確認ください。';
   }
   if (msg.includes('User not found')) {
     return '登録されているスタッフアカウントが見つかりません。';
@@ -295,18 +322,72 @@ export const authService = {
   },
 
   /**
-   * メールアドレスとパスワードによるスタッフログイン
+   * スタッフログイン（メールアドレス入力不要対応・Supabase Auth 連携）
    */
-  async signInWithPassword(email: string, password: string): Promise<{
+  async signInWithPassword(emailOrId: string, password: string): Promise<{
     user: StaffUser | null;
     error: string | null;
+    requiresLoginId?: boolean;
   }> {
     const client = getSupabaseClient() || supabase;
+    const trimmedInput = (emailOrId || '').trim();
 
     if (isSupabaseConfigured() && client) {
       try {
+        const envDefaultEmail =
+          (typeof import.meta !== 'undefined' && import.meta.env?.VITE_STAFF_LOGIN_EMAIL
+            ? String(import.meta.env.VITE_STAFF_LOGIN_EMAIL).trim()
+            : '') || '';
+        const rememberedAccount = getRememberedStaffLoginId();
+        const effectiveAccount = trimmedInput || envDefaultEmail || rememberedAccount;
+
+        // メールアドレスが指定または記憶されていない場合・＠なしスタッフIDの場合は、サーバーAPI経由で解決してSupabaseセッションを確立
+        if (!effectiveAccount || !effectiveAccount.includes('@')) {
+          const { url, anonKey } = getSupabaseEnv();
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+          };
+          if (url) headers['X-Supabase-Url'] = url;
+          if (anonKey) headers['X-Supabase-Anon-Key'] = anonKey;
+
+          const apiRes = await fetch('/api/staff-login', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              loginId: effectiveAccount || undefined,
+              password,
+            }),
+          });
+
+          const apiData = await apiRes.json().catch(() => ({}));
+          if (!apiRes.ok) {
+            return {
+              user: null,
+              error: apiData?.error || 'ログインに失敗しました。',
+              requiresLoginId: apiData?.code === 'STAFF_LOGIN_ACCOUNT_REQUIRED',
+            };
+          }
+
+          if (apiData?.session?.access_token && apiData?.session?.refresh_token) {
+            await client.auth.setSession({
+              access_token: apiData.session.access_token,
+              refresh_token: apiData.session.refresh_token,
+            });
+          }
+
+          const loggedInUser: StaffUser = apiData.user;
+          if (trimmedInput) {
+            saveRememberedStaffLoginId(trimmedInput);
+          } else if (loggedInUser?.email) {
+            saveRememberedStaffLoginId(loggedInUser.email);
+          }
+          writeAuthSession(loggedInUser);
+          return { user: loggedInUser, error: null };
+        }
+
+        // メールアドレスが解決済みの場合はSupabase Authで直接サインイン
         const { data, error } = await client.auth.signInWithPassword({
-          email: email.trim(),
+          email: effectiveAccount,
           password,
         });
 
@@ -326,7 +407,7 @@ export const authService = {
             console.warn('[authService] Failed to fetch staff profile on login:', pError);
             return {
               user: null,
-              error: `スタッフ権限の確認中にエラーが発生しました: ${pError.message}`,
+              error: `スタッフ権限の確認中にエラーが発生しました: ${formatAuthErrorMessage(pError)}`,
             };
           }
 
@@ -339,15 +420,20 @@ export const authService = {
           }
 
           const staffRole = profile.role as 'admin' | 'staff' | 'view_only';
-          const staffName = profile.name || data.user.user_metadata?.full_name || email.split('@')[0] || 'スタッフ';
+          const staffName =
+            profile.name ||
+            data.user.user_metadata?.full_name ||
+            effectiveAccount.split('@')[0] ||
+            'スタッフ';
 
           const staffUser: StaffUser = {
             id: data.user.id,
-            email: data.user.email || email,
+            email: data.user.email || effectiveAccount,
             name: staffName,
             role: staffRole,
           };
 
+          saveRememberedStaffLoginId(trimmedInput || effectiveAccount);
           writeAuthSession(staffUser);
           return { user: staffUser, error: null };
         }
@@ -358,12 +444,11 @@ export const authService = {
       }
     }
 
-    // Supabaseが未設定の場合のローカル環境用フォールバック
-    // デモ用アカウント、または入力された情報で一時ログインを許可
+    // Supabaseが未設定の場合のローカル環境用フォールバック（メール入力不要）
     if (password.length >= 6) {
       const demoUser: StaffUser = {
         id: `staff-local-${Date.now()}`,
-        email: email.trim(),
+        email: trimmedInput || 'staff@sakurai.clinic',
         name: '院長 桜井 (ローカル)',
         role: 'staff',
       };
