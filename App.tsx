@@ -23,6 +23,7 @@ import { StaffPatients } from './src/components/staff/StaffPatients';
 import { StaffPatientDetail } from './src/components/staff/StaffPatientDetail';
 import { StaffPendingReviews } from './src/components/staff/StaffPendingReviews';
 import { StaffLogin } from './src/components/staff/StaffLogin';
+import { StaffAdminModal } from './src/components/staff/StaffAdminModal';
 import { authService, StaffUser } from './src/services/authService';
 import { User } from 'lucide-react';
 
@@ -34,6 +35,7 @@ export default function App() {
   const [staffUser, setStaffUser] = useState<StaffUser | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState<boolean>(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [showStaffAdminModal, setShowStaffAdminModal] = useState<boolean>(false);
 
   // 認証初期化完了Ref・現在のユーザーRef（二重実行・遅延レースコンディション防止）
   const authInitializedRef = useRef<boolean>(false);
@@ -257,6 +259,7 @@ export default function App() {
 
   // スタッフログアウト（セッション終了・State完全消去・進行中非同期処理の確実な遮断）
   const handleStaffSignOut = async () => {
+    setShowStaffAdminModal(false);
     await authService.signOut();
     currentStaffUserRef.current = null;
     setStaffUser(null);
@@ -559,6 +562,9 @@ export default function App() {
           pendingCount={pendingMeals.length + unreadConsultations.length}
           staffUser={staffUser}
           onSignOut={handleStaffSignOut}
+          onOpenStaffAdmin={
+            staffUser.role === 'admin' ? () => setShowStaffAdminModal(true) : undefined
+          }
         />
 
         {/* メインコンテンツ領域（スタッフ専用画面のみ表示。患者画面・ダッシュボード・確認待ちは非表示で既存コード・データは保持） */}
@@ -641,6 +647,13 @@ export default function App() {
           onStaffTabChange={(tab) => setStaffTab(tab)}
           pendingCount={pendingMeals.length}
         />
+
+        {showStaffAdminModal && staffUser.role === 'admin' && (
+          <StaffAdminModal
+            currentUser={staffUser}
+            onClose={() => setShowStaffAdminModal(false)}
+          />
+        )}
       </div>
     </div>
   );

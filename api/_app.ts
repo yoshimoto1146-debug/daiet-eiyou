@@ -131,6 +131,8 @@ async function verifyStaffAuthMiddleware(req: Request, res: Response, next: Next
 
   // 1. Supabaseクライアント（サーバー環境変数またはリクエストヘッダーからの動的構築）による検証
   let activeSupabase = serverSupabase;
+  let activeSupabaseUrl = supabaseUrl;
+  let activeSupabaseAnonKey = supabaseAnonKey;
   if (!activeSupabase) {
     const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
     const clientAnonKey = normalizeSupabaseAnonKey(
@@ -147,25 +149,44 @@ async function verifyStaffAuthMiddleware(req: Request, res: Response, next: Next
         activeSupabase = createClient(clientUrl, clientAnonKey, {
           auth: { persistSession: false, autoRefreshToken: false },
         });
+        activeSupabaseUrl = clientUrl;
+        activeSupabaseAnonKey = clientAnonKey;
       } catch (initErr) {
         console.warn('[server:auth] Failed to initialize dynamic Supabase client:', initErr);
       }
     }
   }
 
-  if (activeSupabase) {
+  if (activeSupabase && activeSupabaseUrl && activeSupabaseAnonKey) {
     try {
       const { data: userData, error: userError } = await activeSupabase.auth.getUser(token);
       if (!userError && userData?.user) {
         const verifiedUserId = userData.user.id;
 
-        const { data: staffProfile } = await activeSupabase
+        const userScopedClient = createClient(activeSupabaseUrl, activeSupabaseAnonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+          global: {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          },
+        });
+
+        const { data: staffProfile, error: staffProfileError } = await userScopedClient
           .from('staff_users')
           .select('name, role, title')
           .eq('auth_user_id', verifiedUserId)
           .maybeSingle();
 
-        const role = staffProfile?.role || (userData.user.user_metadata?.role as string) || 'staff';
+        if (staffProfileError || !staffProfile || !staffProfile.role) {
+          return res.status(403).json({
+            code: 'STAFF_USER_NOT_AUTHORIZED',
+            error:
+              '管理者によるスタッフ承認（staff_users登録）が完了していないため、AI機能を利用できません。',
+          });
+        }
+
+        const role = staffProfile.role as string;
 
         if (role === 'view_only') {
           return res.status(403).json({
@@ -189,7 +210,7 @@ async function verifyStaffAuthMiddleware(req: Request, res: Response, next: Next
         (req as any).staffUser = {
           userId: verifiedUserId,
           role,
-          name: staffProfile?.name || userData.user.user_metadata?.full_name || 'スタッフ',
+          name: staffProfile.name || userData.user.user_metadata?.full_name || 'スタッフ',
         };
         return next();
       }
@@ -471,6 +492,7 @@ export function createApiApp() {
       vercelEnv: process.env.VERCEL_ENV || null,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       staffSharedPasswordConfigured: Boolean((process.env.STAFF_SHARED_PASSWORD || '').trim()),
+      staffRegistrationConfigured: Boolean((process.env.STAFF_REGISTRATION_CODE || '').trim()),
       staffDefaultLoginConfigured: Boolean((process.env.STAFF_LOGIN_EMAIL || '').trim()),
       staffLoginPasswordConfigured: Boolean((process.env.STAFF_LOGIN_PASSWORD || '').trim()),
     });
@@ -654,6 +676,180 @@ export function createApiApp() {
       return res.status(500).json({
         code: 'STAFF_LOGIN_INTERNAL_ERROR',
         error: err?.message || 'スタッフログイン処理中にエラーが発生しました。',
+      });
+    }
+  });
+
+  // スタッフ個人アカウント初回登録エンドポイント（サーバー側登録コード検証＋Supabase Authサインアップ、RLS維持）
+  app.post('/api/staff-register', async (req, res) => {
+    try {
+      const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
+      const rateCheck = checkRateLimit(`staff-register:${clientIp}`, 8, 60000);
+      if (!rateCheck.allowed) {
+        return res.status(429).json({
+          code: 'STAFF_REGISTER_RATE_LIMITED',
+          error: '登録試行回数が多すぎます。しばらく時間をおいてから再度お試しください。',
+        });
+      }
+
+      const { name, email, password, title, registrationCode } = req.body || {};
+      const trimmedName = typeof name === 'string' ? name.trim() : '';
+      const trimmedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      const rawPassword = typeof password === 'string' ? password : '';
+      const trimmedTitle = typeof title === 'string' ? title.trim() : '';
+      const trimmedCode = typeof registrationCode === 'string' ? registrationCode.trim() : '';
+
+      if (!trimmedName || trimmedName.length < 1 || trimmedName.length > 60) {
+        return res.status(400).json({
+          code: 'STAFF_REGISTER_NAME_INVALID',
+          error: 'お名前を正しく入力してください（1〜60文字）。',
+        });
+      }
+
+      if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+        return res.status(400).json({
+          code: 'STAFF_REGISTER_EMAIL_INVALID',
+          error: '有効なメールアドレスを入力してください。',
+        });
+      }
+
+      if (!rawPassword || rawPassword.length < 8) {
+        return res.status(400).json({
+          code: 'STAFF_REGISTER_PASSWORD_SHORT',
+          error: 'パスワードは8文字以上で入力してください。',
+        });
+      }
+
+      if (!trimmedCode) {
+        return res.status(400).json({
+          code: 'STAFF_REGISTRATION_CODE_EMPTY',
+          error: 'スタッフ登録コードを入力してください。',
+        });
+      }
+
+      const configuredRegCode = String(process.env.STAFF_REGISTRATION_CODE ?? '')
+        .replace(/^['"]+|['"]+$/g, '')
+        .trim();
+
+      if (!configuredRegCode) {
+        return res.status(500).json({
+          code: 'STAFF_REGISTRATION_CODE_NOT_CONFIGURED',
+          error:
+            'サーバー環境変数 STAFF_REGISTRATION_CODE が設定されていません。管理者にお問い合わせください。',
+        });
+      }
+
+      const inputBuf = Buffer.from(trimmedCode, 'utf8');
+      const expectedBuf = Buffer.from(configuredRegCode, 'utf8');
+      const codeMatched =
+        inputBuf.length === expectedBuf.length &&
+        inputBuf.length > 0 &&
+        crypto.timingSafeEqual(inputBuf, expectedBuf);
+
+      if (!codeMatched) {
+        return res.status(401).json({
+          code: 'STAFF_REGISTRATION_CODE_MISMATCH',
+          error: 'スタッフ登録コードが正しくありません。',
+        });
+      }
+
+      const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
+      const clientAnonKey = normalizeSupabaseAnonKey(
+        req.headers['x-supabase-anon-key'] || supabaseAnonKey
+      );
+      const hasValidSupabase = Boolean(
+        clientUrl &&
+          clientAnonKey &&
+          clientUrl.startsWith('https://') &&
+          !clientUrl.includes('placeholder') &&
+          !clientUrl.includes('your-project') &&
+          !clientUrl.includes('supabase.com/dashboard') &&
+          clientAnonKey.length > 20
+      );
+
+      if (!hasValidSupabase) {
+        return res.status(500).json({
+          code: 'SUPABASE_CONFIG_MISSING',
+          error:
+            'スタッフ個人登録にはSupabaseのURLおよびAnon Key設定が必要です。環境変数をご確認ください。',
+        });
+      }
+
+      // anon key のみ使用（service_role 不使用）。RLSにより staff_users へは管理者承認時のみ登録可能。
+      const authClient = createClient(clientUrl, clientAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+
+      const { data, error } = await authClient.auth.signUp({
+        email: trimmedEmail,
+        password: rawPassword,
+        options: {
+          data: {
+            full_name: trimmedName,
+            ...(trimmedTitle ? { title: trimmedTitle } : {}),
+          },
+        },
+      });
+
+      if (error) {
+        const msg = error.message || '';
+        if (msg.toLowerCase().includes('already registered') || msg.toLowerCase().includes('user already')) {
+          return res.status(409).json({
+            code: 'STAFF_EMAIL_ALREADY_REGISTERED',
+            error: 'このメールアドレスはすでに登録されています。個別ログインタブからログインしてください。',
+          });
+        }
+        if (msg.toLowerCase().includes('password should be')) {
+          return res.status(400).json({
+            code: 'STAFF_PASSWORD_WEAK',
+            error: 'パスワードがSupabase Authのセキュリティ要件を満たしていません。より複雑なパスワードを設定してください。',
+          });
+        }
+        if (msg.toLowerCase().includes('rate limit') || msg.toLowerCase().includes('too many')) {
+          return res.status(429).json({
+            code: 'SUPABASE_SIGNUP_RATE_LIMITED',
+            error: '登録リクエストが多すぎます。しばらく時間をおいてから再度お試しください。',
+          });
+        }
+        return res.status(400).json({
+          code: 'SUPABASE_SIGNUP_FAILED',
+          error: `アカウント登録に失敗しました: ${msg}`,
+        });
+      }
+
+      if (!data?.user) {
+        return res.status(500).json({
+          code: 'SUPABASE_SIGNUP_NO_USER',
+          error: '登録ユーザー情報を取得できませんでした。',
+        });
+      }
+
+      // Supabase のメール確認有効時に既存メールへ signUp すると identities が空配列で返る場合の検知
+      if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        return res.status(409).json({
+          code: 'STAFF_EMAIL_ALREADY_REGISTERED',
+          error: 'このメールアドレスはすでに登録済みの可能性があります。個別ログインタブからログインをお試しください。',
+        });
+      }
+
+      return res.status(201).json({
+        pendingApproval: true,
+        requiresEmailConfirmation: !data.session,
+        userId: data.user.id,
+        email: data.user.email || trimmedEmail,
+        name: trimmedName,
+        session: data.session
+          ? {
+              access_token: data.session.access_token,
+              refresh_token: data.session.refresh_token,
+            }
+          : null,
+      });
+    } catch (err: any) {
+      console.error('[/api/staff-register] Error:', err);
+      return res.status(500).json({
+        code: 'STAFF_REGISTER_INTERNAL_ERROR',
+        error: err?.message || 'スタッフ登録処理中にエラーが発生しました。',
       });
     }
   });

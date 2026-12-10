@@ -1,6 +1,6 @@
 import React from 'react';
 import { UserRole } from '../../types';
-import { Activity, ShieldCheck, User, LogOut, Lock } from 'lucide-react';
+import { Activity, ShieldCheck, LogOut, Lock, Users } from 'lucide-react';
 import { StaffUser } from '../../services/authService';
 
 interface HeaderProps {
@@ -10,15 +10,13 @@ interface HeaderProps {
   pendingCount?: number;
   staffUser?: StaffUser | null;
   onSignOut?: () => void;
+  onOpenStaffAdmin?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  currentRole,
-  onRoleChange,
-  patientName = '佐藤 美咲 様',
-  pendingCount = 0,
   staffUser = null,
   onSignOut,
+  onOpenStaffAdmin,
 }) => {
   return (
     <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-rose-100 shadow-xs">
@@ -41,19 +39,31 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* サブバー: スタッフ認証ステータス */}
       {staffUser ? (
-        <div className="bg-slate-900 text-white px-4 py-1.5 text-xs flex justify-between items-center max-w-md mx-auto border-t border-slate-800">
-          <span className="font-medium text-slate-200 flex items-center gap-1.5 truncate max-w-[240px]">
+        <div className="bg-slate-900 text-white px-4 py-1.5 text-xs flex justify-between items-center max-w-md mx-auto border-t border-slate-800 gap-2">
+          <span className="font-medium text-slate-200 flex items-center gap-1.5 truncate min-w-0">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span className="truncate">{staffUser.name || staffUser.email}</span>
           </span>
-          <button
-            type="button"
-            onClick={onSignOut}
-            className="text-[11px] bg-slate-800 hover:bg-slate-700 active:bg-slate-950 text-rose-300 hover:text-white px-2.5 py-0.5 rounded-lg border border-slate-700 font-medium flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
-          >
-            <LogOut className="w-3 h-3" />
-            ログアウト
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {staffUser.role === 'admin' && onOpenStaffAdmin && (
+              <button
+                type="button"
+                onClick={onOpenStaffAdmin}
+                className="text-[11px] bg-slate-800 hover:bg-slate-700 text-emerald-300 hover:text-white px-2 py-0.5 rounded-lg border border-slate-700 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+              >
+                <Users className="w-3 h-3" />
+                スタッフ承認
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="text-[11px] bg-slate-800 hover:bg-slate-700 active:bg-slate-950 text-rose-300 hover:text-white px-2.5 py-0.5 rounded-lg border border-slate-700 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3 h-3" />
+              ログアウト
+            </button>
+          </div>
         </div>
       ) : (
         <div className="bg-slate-900 text-white px-4 py-1.5 text-xs flex justify-between items-center max-w-md mx-auto border-t border-slate-800">
