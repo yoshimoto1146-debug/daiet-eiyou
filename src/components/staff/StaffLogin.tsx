@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Lock, UserCheck, Eye, EyeOff, ShieldCheck, AlertCircle, CheckCircle2, Activity } from 'lucide-react';
-import { authService, getRememberedStaffLoginId, StaffUser } from '../../services/authService';
+import React, { useState } from 'react';
+import { Lock, Eye, EyeOff, ShieldCheck, AlertCircle, CheckCircle2, Activity } from 'lucide-react';
+import { authService, StaffUser } from '../../services/authService';
 import { getSupabaseEnv, isSupabaseConfigured, isSupabaseDashboardUrl } from '../../lib/supabase';
 
 interface StaffLoginProps {
@@ -9,16 +9,6 @@ interface StaffLoginProps {
 }
 
 export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
-  const envDefaultEmail =
-    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_STAFF_LOGIN_EMAIL) || '';
-  const rememberedLoginId = getRememberedStaffLoginId();
-  const initialAccount = rememberedLoginId || '';
-
-  const [loginId, setLoginId] = useState(initialAccount);
-  const [showAccountInput, setShowAccountInput] = useState<boolean>(false);
-  const [serverHasDefaultAccount, setServerHasDefaultAccount] = useState<boolean>(
-    Boolean(envDefaultEmail || rememberedLoginId)
-  );
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -27,25 +17,6 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
   const isConfigured = isSupabaseConfigured();
   const rawUrl = getSupabaseEnv().url;
   const hasDashboardUrlError = isSupabaseDashboardUrl(rawUrl);
-
-  useEffect(() => {
-    if (!isConfigured || envDefaultEmail || rememberedLoginId) {
-      return;
-    }
-    let mounted = true;
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!mounted || !data) return;
-        if (data.staffDefaultLoginConfigured) {
-          setServerHasDefaultAccount(true);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      mounted = false;
-    };
-  }, [isConfigured, envDefaultEmail, rememberedLoginId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,12 +30,9 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
     setIsLoading(true);
 
     try {
-      const result = await authService.signInWithPassword(loginId, password);
+      const result = await authService.signInWithPassword(password);
 
       if (result.error || !result.user) {
-        if (result.requiresLoginId) {
-          setShowAccountInput(true);
-        }
         setErrorMessage(result.error || 'ログインに失敗しました。');
       } else {
         onLoginSuccess(result.user);
@@ -126,57 +94,12 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
           </div>
         )}
 
-        {/* ログインフォーム（メールアドレス入力不要） */}
+        {/* ログインフォーム（パスワード入力欄とログインボタンのみ） */}
         <form onSubmit={handleSubmit} className="space-y-4">
-          {isConfigured && (showAccountInput || (!serverHasDefaultAccount && !rememberedLoginId)) && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-semibold text-slate-700">
-                  スタッフID（任意・メール不要）
-                </label>
-                {serverHasDefaultAccount && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoginId('');
-                      setShowAccountInput(false);
-                    }}
-                    className="text-[11px] text-slate-500 hover:text-slate-700 underline cursor-pointer"
-                  >
-                    パスワードのみでログイン
-                  </button>
-                )}
-              </div>
-              <div className="relative">
-                <UserCheck className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  autoComplete="username"
-                  placeholder="空欄可（またはスタッフID）"
-                  value={loginId}
-                  onChange={(e) => setLoginId(e.target.value)}
-                  className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-rose-500 focus:outline-none transition-all"
-                />
-              </div>
-            </div>
-          )}
-
-          {/* パスワード */}
           <div className="space-y-1">
-            <div className="flex items-center justify-between">
-              <label className="block text-xs font-semibold text-slate-700">
-                パスワード
-              </label>
-              {isConfigured && !showAccountInput && (serverHasDefaultAccount || rememberedLoginId) && (
-                <button
-                  type="button"
-                  onClick={() => setShowAccountInput(true)}
-                  className="text-[11px] text-slate-500 hover:text-slate-700 underline cursor-pointer"
-                >
-                  IDを指定・切替
-                </button>
-              )}
-            </div>
+            <label className="block text-xs font-semibold text-slate-700">
+              スタッフパスワード
+            </label>
             <div className="relative">
               <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -191,6 +114,7 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
+                aria-label={showPassword ? 'パスワードを隠す' : 'パスワードを表示'}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5"
               >
                 {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -198,7 +122,6 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
             </div>
           </div>
 
-          {/* ログインボタン */}
           <button
             type="submit"
             disabled={isLoading}
@@ -210,7 +133,7 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
                 認証確認中...
               </>
             ) : (
-              'スタッフとしてログイン'
+              'ログイン'
             )}
           </button>
         </form>
@@ -222,7 +145,7 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
             患者カルテ保護のためのアクセス制限
           </p>
           <p>
-            メールアドレスの入力は不要です。スタッフ用パスワードを入力してログインしてください。
+            スタッフ用パスワードを入力してログインしてください。
           </p>
         </div>
       </div>

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express, { Request, Response, NextFunction } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
@@ -468,13 +469,12 @@ export function createApiApp() {
       ok: true,
       runtime: process.env.VERCEL === '1' ? 'vercel' : 'express',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      staffDefaultLoginConfigured: Boolean(
-        (process.env.STAFF_LOGIN_EMAIL || process.env.VITE_STAFF_LOGIN_EMAIL || '').trim()
-      ),
+      staffSharedPasswordConfigured: Boolean((process.env.STAFF_SHARED_PASSWORD || '').trim()),
+      staffDefaultLoginConfigured: Boolean((process.env.STAFF_LOGIN_EMAIL || '').trim()),
     });
   });
 
-  // メールアドレス入力不要のスタッフログイン支援エンドポイント（Supabase Auth + staff_users 検証）
+  // パスワード単体ログイン用エンドポイント（サーバー側で共通パスワード検証後にSupabase Authセッション発行 + staff_users検証）
   app.post('/api/staff-login', async (req, res) => {
     try {
       const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
@@ -485,77 +485,105 @@ export function createApiApp() {
         });
       }
 
-      const { loginId, password } = req.body || {};
+      const { password } = req.body || {};
       if (!password || typeof password !== 'string') {
         return res.status(400).json({ error: 'パスワードを入力してください。' });
+      }
+
+      const configuredSharedPassword = String(process.env.STAFF_SHARED_PASSWORD ?? '')
+        .replace(/^['"]+|['"]+$/g, '')
+        .trim();
+
+      if (!configuredSharedPassword) {
+        return res.status(500).json({
+          code: 'STAFF_SHARED_PASSWORD_NOT_CONFIGURED',
+          error:
+            'サーバー環境変数 STAFF_SHARED_PASSWORD が設定されていません。管理者にお問い合わせください。',
+        });
+      }
+
+      const inputBuf = Buffer.from(password, 'utf8');
+      const expectedBuf = Buffer.from(configuredSharedPassword, 'utf8');
+      const passwordMatched =
+        inputBuf.length === expectedBuf.length &&
+        inputBuf.length > 0 &&
+        crypto.timingSafeEqual(inputBuf, expectedBuf);
+
+      if (!passwordMatched) {
+        return res.status(401).json({ error: 'パスワードが正しくありません。' });
       }
 
       const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
       const clientAnonKey = normalizeSupabaseAnonKey(
         req.headers['x-supabase-anon-key'] || supabaseAnonKey
       );
-      if (
-        !clientUrl ||
-        !clientAnonKey ||
-        !clientUrl.startsWith('https://') ||
-        clientUrl.includes('supabase.com/dashboard') ||
-        clientAnonKey.length <= 20
-      ) {
-        return res.status(500).json({
-          error:
-            'SupabaseのURLまたはAnon Keyが正しく設定されていません。Project Settings > API の Project URL（https://〇〇〇.supabase.co）をご確認ください。',
+      const hasValidSupabase = Boolean(
+        clientUrl &&
+          clientAnonKey &&
+          clientUrl.startsWith('https://') &&
+          !clientUrl.includes('placeholder') &&
+          !clientUrl.includes('your-project') &&
+          !clientUrl.includes('supabase.com/dashboard') &&
+          clientAnonKey.length > 20
+      );
+
+      if (!hasValidSupabase) {
+        const isProd = process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
+        if (isProd) {
+          return res.status(500).json({
+            error:
+              'SupabaseのURLまたはAnon Keyが正しく設定されていません。Project Settings > API の Project URL（https://〇〇〇.supabase.co）をご確認ください。',
+          });
+        }
+
+        return res.json({
+          localOnly: true,
+          user: {
+            id: 'staff-local-01',
+            email: 'staff@sakurai.clinic',
+            name: '院長 桜井 (ローカル)',
+            role: 'staff',
+          },
         });
       }
 
-      const trimmedId = typeof loginId === 'string' ? loginId.trim() : '';
-      const configuredDefaultEmail = String(
-        process.env.STAFF_LOGIN_EMAIL || process.env.VITE_STAFF_LOGIN_EMAIL || ''
-      )
+      const staffLoginEmail = String(process.env.STAFF_LOGIN_EMAIL || '')
         .trim()
         .replace(/^['"]+|['"]+$/g, '');
-      const configuredDomain = String(process.env.STAFF_LOGIN_DOMAIN || 'sakura-seikotsu.local')
-        .trim()
-        .replace(/^@+/, '');
 
-      let resolvedEmail = '';
-      if (trimmedId) {
-        if (trimmedId.includes('@')) {
-          resolvedEmail = trimmedId;
-        } else if (
-          configuredDefaultEmail &&
-          configuredDefaultEmail.split('@')[0].toLowerCase() === trimmedId.toLowerCase()
-        ) {
-          resolvedEmail = configuredDefaultEmail;
-        } else {
-          resolvedEmail = `${trimmedId}@${configuredDomain}`;
-        }
-      } else if (configuredDefaultEmail) {
-        resolvedEmail = configuredDefaultEmail;
-      }
-
-      if (!resolvedEmail) {
-        return res.status(400).json({
-          code: 'STAFF_LOGIN_ACCOUNT_REQUIRED',
+      if (!staffLoginEmail) {
+        return res.status(500).json({
+          code: 'STAFF_LOGIN_EMAIL_NOT_CONFIGURED',
           error:
-            'パスワードのみでログインするには、Vercel環境変数 STAFF_LOGIN_EMAIL を設定するか、初回のみスタッフID（またはアカウント）を入力してください。',
+            'サーバー環境変数 STAFF_LOGIN_EMAIL が設定されていません。Supabase Authに登録されたスタッフ用メールアドレスを設定してください。',
         });
       }
+
+      const staffLoginPassword = String(process.env.STAFF_LOGIN_PASSWORD ?? '')
+        .replace(/^['"]+|['"]+$/g, '')
+        .trim();
+      const effectiveSupabasePassword = staffLoginPassword || password;
 
       const authClient = createClient(clientUrl, clientAnonKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
 
       const { data, error } = await authClient.auth.signInWithPassword({
-        email: resolvedEmail,
-        password,
+        email: staffLoginEmail,
+        password: effectiveSupabasePassword,
       });
 
       if (error || !data?.session || !data?.user) {
-        const msg = error?.message || 'ログイン情報が正しくありません。';
-        if (msg.includes('Invalid login credentials') || msg.includes('invalid_grant')) {
-          return res.status(401).json({ error: 'スタッフIDまたはパスワードが正しくありません。' });
+        const msg = error?.message || '';
+        if (msg.includes('Email not confirmed')) {
+          return res.status(401).json({
+            error: 'Supabase Authアカウントのメール確認が完了していません。Supabase側の設定をご確認ください。',
+          });
         }
-        return res.status(401).json({ error: msg });
+        return res.status(401).json({
+          error:
+            'パスワード確認後のSupabase Authセッション発行に失敗しました。STAFF_LOGIN_EMAILおよびSupabase Authのアカウント設定をご確認ください。',
+        });
       }
 
       // RLS検証のため、取得したアクセストークン付きクライアントで staff_users を確認
@@ -601,7 +629,7 @@ export function createApiApp() {
         },
         user: {
           id: data.user.id,
-          email: data.user.email || resolvedEmail,
+          email: data.user.email || staffLoginEmail,
           name: staffName,
           role: staffRole,
         },

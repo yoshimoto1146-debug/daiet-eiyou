@@ -8,7 +8,7 @@ export interface StaffUser {
 }
 
 const LOCAL_STAFF_SESSION_KEY = 'sakura_staff_auth_session';
-const REMEMBERED_STAFF_LOGIN_KEY = 'sakura_staff_login_account';
+const LEGACY_REMEMBERED_STAFF_LOGIN_KEY = 'sakura_staff_login_account';
 const memoryAuthStore: Record<string, string> = {};
 
 function readAuthSession(): StaffUser | null {
@@ -37,33 +37,12 @@ function writeAuthSession(user: StaffUser): void {
 function removeAuthSession(): void {
   if (typeof window === 'undefined') {
     delete memoryAuthStore[LOCAL_STAFF_SESSION_KEY];
+    delete memoryAuthStore[LEGACY_REMEMBERED_STAFF_LOGIN_KEY];
     return;
   }
   try {
     window.localStorage.removeItem(LOCAL_STAFF_SESSION_KEY);
-  } catch {}
-}
-
-export function getRememberedStaffLoginId(): string {
-  if (typeof window === 'undefined') {
-    return memoryAuthStore[REMEMBERED_STAFF_LOGIN_KEY] || '';
-  }
-  try {
-    return window.localStorage.getItem(REMEMBERED_STAFF_LOGIN_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function saveRememberedStaffLoginId(accountId: string): void {
-  const trimmed = String(accountId || '').trim();
-  if (!trimmed) return;
-  if (typeof window === 'undefined') {
-    memoryAuthStore[REMEMBERED_STAFF_LOGIN_KEY] = trimmed;
-    return;
-  }
-  try {
-    window.localStorage.setItem(REMEMBERED_STAFF_LOGIN_KEY, trimmed);
+    window.localStorage.removeItem(LEGACY_REMEMBERED_STAFF_LOGIN_KEY);
   } catch {}
 }
 
@@ -78,7 +57,7 @@ function formatAuthErrorMessage(error: any): string {
     return 'SupabaseのURL設定に余分なパスが含まれている可能性があります（Project Settings > API の https://〇〇〇.supabase.co をご確認ください）。';
   }
   if (msg.includes('Invalid login credentials') || msg.includes('invalid_grant')) {
-    return 'スタッフIDまたはパスワードが正しくありません。';
+    return 'パスワードが正しくありません。';
   }
   if (msg.includes('Email not confirmed')) {
     return 'アカウントのメール確認が完了していません。Supabase側のアカウント設定をご確認ください。';
@@ -322,144 +301,100 @@ export const authService = {
   },
 
   /**
-   * スタッフログイン（メールアドレス入力不要対応・Supabase Auth 連携）
+   * スタッフログイン（パスワード単体入力・サーバー側共通パスワード検証＋Supabase Authセッション発行）
    */
-  async signInWithPassword(emailOrId: string, password: string): Promise<{
+  async signInWithPassword(password: string): Promise<{
     user: StaffUser | null;
     error: string | null;
-    requiresLoginId?: boolean;
   }> {
+    if (!password || typeof password !== 'string') {
+      return { user: null, error: 'パスワードを入力してください。' };
+    }
+
     const client = getSupabaseClient() || supabase;
-    const trimmedInput = (emailOrId || '').trim();
+    const configured = isSupabaseConfigured();
 
-    if (isSupabaseConfigured() && client) {
-      try {
-        const envDefaultEmail =
-          (typeof import.meta !== 'undefined' && import.meta.env?.VITE_STAFF_LOGIN_EMAIL
-            ? String(import.meta.env.VITE_STAFF_LOGIN_EMAIL).trim()
-            : '') || '';
-        const rememberedAccount = getRememberedStaffLoginId();
-        const effectiveAccount = trimmedInput || envDefaultEmail || rememberedAccount;
+    try {
+      const { url, anonKey } = getSupabaseEnv();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (url) headers['X-Supabase-Url'] = url;
+      if (anonKey) headers['X-Supabase-Anon-Key'] = anonKey;
 
-        // メールアドレスが指定または記憶されていない場合・＠なしスタッフIDの場合は、サーバーAPI経由で解決してSupabaseセッションを確立
-        if (!effectiveAccount || !effectiveAccount.includes('@')) {
-          const { url, anonKey } = getSupabaseEnv();
-          const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
+      const apiEndpoint =
+        typeof window !== 'undefined'
+          ? '/api/staff-login'
+          : `${(typeof process !== 'undefined' && process.env?.APP_URL) || 'http://127.0.0.1:3000'}/api/staff-login`;
+
+      const apiRes = await fetch(apiEndpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ password }),
+      });
+
+      const apiData = await apiRes.json().catch(() => ({}));
+      if (!apiRes.ok) {
+        return {
+          user: null,
+          error: apiData?.error || 'ログインに失敗しました。',
+        };
+      }
+
+      if (configured && client) {
+        if (!apiData?.session?.access_token || !apiData?.session?.refresh_token) {
+          return {
+            user: null,
+            error: 'Supabase Authセッションの確立に失敗しました。再度お試しください。',
           };
-          if (url) headers['X-Supabase-Url'] = url;
-          if (anonKey) headers['X-Supabase-Anon-Key'] = anonKey;
-
-          const apiRes = await fetch('/api/staff-login', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              loginId: effectiveAccount || undefined,
-              password,
-            }),
-          });
-
-          const apiData = await apiRes.json().catch(() => ({}));
-          if (!apiRes.ok) {
-            return {
-              user: null,
-              error: apiData?.error || 'ログインに失敗しました。',
-              requiresLoginId: apiData?.code === 'STAFF_LOGIN_ACCOUNT_REQUIRED',
-            };
-          }
-
-          if (apiData?.session?.access_token && apiData?.session?.refresh_token) {
-            await client.auth.setSession({
-              access_token: apiData.session.access_token,
-              refresh_token: apiData.session.refresh_token,
-            });
-          }
-
-          const loggedInUser: StaffUser = apiData.user;
-          if (trimmedInput) {
-            saveRememberedStaffLoginId(trimmedInput);
-          } else if (loggedInUser?.email) {
-            saveRememberedStaffLoginId(loggedInUser.email);
-          }
-          writeAuthSession(loggedInUser);
-          return { user: loggedInUser, error: null };
         }
 
-        // メールアドレスが解決済みの場合はSupabase Authで直接サインイン
-        const { data, error } = await client.auth.signInWithPassword({
-          email: effectiveAccount,
-          password,
+        const { error: setSessionError } = await client.auth.setSession({
+          access_token: apiData.session.access_token,
+          refresh_token: apiData.session.refresh_token,
         });
 
-        if (error) {
-          return { user: null, error: formatAuthErrorMessage(error) };
-        }
-
-        if (data.user) {
-          // public.staff_users テーブルから実際の役職・権限を取得
-          const { data: profile, error: pError } = await client
-            .from('staff_users')
-            .select('name, role, title')
-            .eq('auth_user_id', data.user.id)
-            .maybeSingle();
-
-          if (pError) {
-            console.warn('[authService] Failed to fetch staff profile on login:', pError);
-            return {
-              user: null,
-              error: `スタッフ権限の確認中にエラーが発生しました: ${formatAuthErrorMessage(pError)}`,
-            };
-          }
-
-          if (!profile || !profile.role || !['admin', 'staff', 'view_only'].includes(profile.role)) {
-            console.warn('[authService] User not registered in staff_users on login:', data.user.id);
-            return {
-              user: null,
-              error: 'スタッフ管理テーブル(staff_users)に登録されていないか、有効な役割が付与されていません。管理者に権限設定をご依頼ください。',
-            };
-          }
-
-          const staffRole = profile.role as 'admin' | 'staff' | 'view_only';
-          const staffName =
-            profile.name ||
-            data.user.user_metadata?.full_name ||
-            effectiveAccount.split('@')[0] ||
-            'スタッフ';
-
-          const staffUser: StaffUser = {
-            id: data.user.id,
-            email: data.user.email || effectiveAccount,
-            name: staffName,
-            role: staffRole,
+        if (setSessionError) {
+          return {
+            user: null,
+            error: formatAuthErrorMessage(setSessionError),
           };
-
-          saveRememberedStaffLoginId(trimmedInput || effectiveAccount);
-          writeAuthSession(staffUser);
-          return { user: staffUser, error: null };
         }
 
-        return { user: null, error: 'ユーザー情報の取得に失敗しました。' };
-      } catch (err: any) {
-        return { user: null, error: formatAuthErrorMessage(err) };
+        const loggedInUser = apiData?.user as StaffUser | undefined;
+        if (!loggedInUser || !['admin', 'staff', 'view_only'].includes(loggedInUser.role)) {
+          return {
+            user: null,
+            error:
+              'スタッフ管理テーブル(staff_users)に登録されていないか、有効な役割が付与されていません。',
+          };
+        }
+
+        writeAuthSession(loggedInUser);
+        return { user: loggedInUser, error: null };
       }
-    }
 
-    // Supabaseが未設定の場合のローカル環境用フォールバック（メール入力不要）
-    if (password.length >= 6) {
-      const demoUser: StaffUser = {
-        id: `staff-local-${Date.now()}`,
-        email: trimmedInput || 'staff@sakurai.clinic',
-        name: '院長 桜井 (ローカル)',
-        role: 'staff',
-      };
-      writeAuthSession(demoUser);
-      return { user: demoUser, error: null };
-    }
+      // Supabase未設定時のローカル開発モード（サーバー側検証済みのセッションのみ許可）
+      const isProduction =
+        typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
+      if (isProduction) {
+        return {
+          user: null,
+          error:
+            '本番環境ではSupabase認証の設定が必要です。環境変数をご確認ください。',
+        };
+      }
 
-    return {
-      user: null,
-      error: 'Supabase未設定時のローカルログインには6文字以上のパスワードを入力してください。',
-    };
+      const localUser = apiData?.user as StaffUser | undefined;
+      if (!localUser || !['admin', 'staff', 'view_only'].includes(localUser.role)) {
+        return { user: null, error: 'スタッフセッションの確立に失敗しました。' };
+      }
+
+      writeAuthSession(localUser);
+      return { user: localUser, error: null };
+    } catch (err: any) {
+      return { user: null, error: formatAuthErrorMessage(err) };
+    }
   },
 
   /**
