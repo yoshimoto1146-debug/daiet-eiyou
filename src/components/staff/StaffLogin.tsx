@@ -22,8 +22,8 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
     e.preventDefault();
     setErrorMessage(null);
 
-    if (!password) {
-      setErrorMessage('パスワードを入力してください。');
+    if (!password.trim()) {
+      setErrorMessage('パスワードを入力してください。 [STAFF_PASSWORD_EMPTY]');
       return;
     }
 
@@ -105,7 +105,10 @@ export const StaffLogin: React.FC<StaffLoginProps> = ({ onLoginSuccess }) => {
               <input
                 type={showPassword ? 'text' : 'password'}
                 required
-                autoComplete="current-password"
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 placeholder="••••••••"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

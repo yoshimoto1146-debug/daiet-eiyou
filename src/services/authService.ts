@@ -57,7 +57,7 @@ function formatAuthErrorMessage(error: any): string {
     return 'SupabaseのURL設定に余分なパスが含まれている可能性があります（Project Settings > API の https://〇〇〇.supabase.co をご確認ください）。';
   }
   if (msg.includes('Invalid login credentials') || msg.includes('invalid_grant')) {
-    return 'パスワードが正しくありません。';
+    return 'Supabase Authの認証情報が一致しません。 [SUPABASE_AUTH_FAILED]';
   }
   if (msg.includes('Email not confirmed')) {
     return 'アカウントのメール確認が完了していません。Supabase側のアカウント設定をご確認ください。';
@@ -307,8 +307,9 @@ export const authService = {
     user: StaffUser | null;
     error: string | null;
   }> {
-    if (!password || typeof password !== 'string') {
-      return { user: null, error: 'パスワードを入力してください。' };
+    const trimmedPassword = typeof password === 'string' ? password.trim() : '';
+    if (!trimmedPassword) {
+      return { user: null, error: 'パスワードを入力してください。 [STAFF_PASSWORD_EMPTY]' };
     }
 
     const client = getSupabaseClient() || supabase;
@@ -330,14 +331,21 @@ export const authService = {
       const apiRes = await fetch(apiEndpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password: trimmedPassword }),
       });
 
       const apiData = await apiRes.json().catch(() => ({}));
       if (!apiRes.ok) {
+        const baseError = apiData?.error || 'ログインに失敗しました。';
+        const errorCode =
+          typeof apiData?.code === 'string' && apiData.code.trim() ? apiData.code.trim() : '';
+        const displayError =
+          errorCode && !baseError.includes(`[${errorCode}]`)
+            ? `${baseError} [${errorCode}]`
+            : baseError;
         return {
           user: null,
-          error: apiData?.error || 'ログインに失敗しました。',
+          error: displayError,
         };
       }
 
@@ -345,7 +353,8 @@ export const authService = {
         if (!apiData?.session?.access_token || !apiData?.session?.refresh_token) {
           return {
             user: null,
-            error: 'Supabase Authセッションの確立に失敗しました。再度お試しください。',
+            error:
+              'Supabase Authセッションの確立に失敗しました。再度お試しください。 [SUPABASE_SESSION_MISSING]',
           };
         }
 
@@ -366,7 +375,7 @@ export const authService = {
           return {
             user: null,
             error:
-              'スタッフ管理テーブル(staff_users)に登録されていないか、有効な役割が付与されていません。',
+              'スタッフ管理テーブル(staff_users)に登録されていないか、有効な役割が付与されていません。 [STAFF_USER_NOT_AUTHORIZED]',
           };
         }
 
@@ -381,13 +390,16 @@ export const authService = {
         return {
           user: null,
           error:
-            '本番環境ではSupabase認証の設定が必要です。環境変数をご確認ください。',
+            '本番環境ではSupabase認証の設定が必要です。環境変数をご確認ください。 [SUPABASE_CONFIG_REQUIRED]',
         };
       }
 
       const localUser = apiData?.user as StaffUser | undefined;
       if (!localUser || !['admin', 'staff', 'view_only'].includes(localUser.role)) {
-        return { user: null, error: 'スタッフセッションの確立に失敗しました。' };
+        return {
+          user: null,
+          error: 'スタッフセッションの確立に失敗しました。 [STAFF_LOCAL_SESSION_FAILED]',
+        };
       }
 
       writeAuthSession(localUser);

@@ -468,9 +468,11 @@ export function createApiApp() {
     return res.json({
       ok: true,
       runtime: process.env.VERCEL === '1' ? 'vercel' : 'express',
+      vercelEnv: process.env.VERCEL_ENV || null,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       staffSharedPasswordConfigured: Boolean((process.env.STAFF_SHARED_PASSWORD || '').trim()),
       staffDefaultLoginConfigured: Boolean((process.env.STAFF_LOGIN_EMAIL || '').trim()),
+      staffLoginPasswordConfigured: Boolean((process.env.STAFF_LOGIN_PASSWORD || '').trim()),
     });
   });
 
@@ -481,13 +483,18 @@ export function createApiApp() {
       const rateCheck = checkRateLimit(`staff-login:${clientIp}`, 12, 60000);
       if (!rateCheck.allowed) {
         return res.status(429).json({
+          code: 'STAFF_LOGIN_RATE_LIMITED',
           error: 'ログイン試行回数が多すぎます。しばらく時間をおいてから再度お試しください。',
         });
       }
 
       const { password } = req.body || {};
-      if (!password || typeof password !== 'string') {
-        return res.status(400).json({ error: 'パスワードを入力してください。' });
+      const trimmedPassword = typeof password === 'string' ? password.trim() : '';
+      if (!trimmedPassword) {
+        return res.status(400).json({
+          code: 'STAFF_PASSWORD_EMPTY',
+          error: 'パスワードを入力してください。',
+        });
       }
 
       const configuredSharedPassword = String(process.env.STAFF_SHARED_PASSWORD ?? '')
@@ -502,7 +509,7 @@ export function createApiApp() {
         });
       }
 
-      const inputBuf = Buffer.from(password, 'utf8');
+      const inputBuf = Buffer.from(trimmedPassword, 'utf8');
       const expectedBuf = Buffer.from(configuredSharedPassword, 'utf8');
       const passwordMatched =
         inputBuf.length === expectedBuf.length &&
@@ -510,7 +517,10 @@ export function createApiApp() {
         crypto.timingSafeEqual(inputBuf, expectedBuf);
 
       if (!passwordMatched) {
-        return res.status(401).json({ error: 'パスワードが正しくありません。' });
+        return res.status(401).json({
+          code: 'STAFF_SHARED_PASSWORD_MISMATCH',
+          error: '共通パスワードが正しくありません。',
+        });
       }
 
       const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
@@ -531,6 +541,7 @@ export function createApiApp() {
         const isProd = process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
         if (isProd) {
           return res.status(500).json({
+            code: 'SUPABASE_CONFIG_MISSING',
             error:
               'SupabaseのURLまたはAnon Keyが正しく設定されていません。Project Settings > API の Project URL（https://〇〇〇.supabase.co）をご確認ください。',
           });
@@ -562,7 +573,7 @@ export function createApiApp() {
       const staffLoginPassword = String(process.env.STAFF_LOGIN_PASSWORD ?? '')
         .replace(/^['"]+|['"]+$/g, '')
         .trim();
-      const effectiveSupabasePassword = staffLoginPassword || password;
+      const effectiveSupabasePassword = staffLoginPassword || trimmedPassword;
 
       const authClient = createClient(clientUrl, clientAnonKey, {
         auth: { persistSession: false, autoRefreshToken: false },
@@ -577,12 +588,14 @@ export function createApiApp() {
         const msg = error?.message || '';
         if (msg.includes('Email not confirmed')) {
           return res.status(401).json({
+            code: 'SUPABASE_EMAIL_NOT_CONFIRMED',
             error: 'Supabase Authアカウントのメール確認が完了していません。Supabase側の設定をご確認ください。',
           });
         }
         return res.status(401).json({
+          code: 'SUPABASE_AUTH_FAILED',
           error:
-            'パスワード確認後のSupabase Authセッション発行に失敗しました。STAFF_LOGIN_EMAILおよびSupabase Authのアカウント設定をご確認ください。',
+            '共通パスワードは一致しましたが、Supabase Authでのセッション発行に失敗しました。STAFF_LOGIN_EMAILおよびSTAFF_LOGIN_PASSWORDの設定をご確認ください。',
         });
       }
 
@@ -604,12 +617,14 @@ export function createApiApp() {
 
       if (pError) {
         return res.status(400).json({
+          code: 'STAFF_PROFILE_QUERY_FAILED',
           error: `スタッフ権限の確認中にエラーが発生しました: ${pError.message}`,
         });
       }
 
       if (!profile || !profile.role || !['admin', 'staff', 'view_only'].includes(profile.role)) {
         return res.status(403).json({
+          code: 'STAFF_USER_NOT_AUTHORIZED',
           error:
             'スタッフ管理テーブル(staff_users)に登録されていないか、有効な役割が付与されていません。',
         });
@@ -637,6 +652,7 @@ export function createApiApp() {
     } catch (err: any) {
       console.error('[/api/staff-login] Error:', err);
       return res.status(500).json({
+        code: 'STAFF_LOGIN_INTERNAL_ERROR',
         error: err?.message || 'スタッフログイン処理中にエラーが発生しました。',
       });
     }
