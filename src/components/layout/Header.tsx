@@ -1,6 +1,6 @@
 import React from 'react';
 import { UserRole } from '../../types';
-import { Activity, ShieldCheck, LogOut, Lock, Users } from 'lucide-react';
+import { Activity, ShieldCheck, LogOut, Lock } from 'lucide-react';
 import { StaffUser } from '../../services/authService';
 
 interface HeaderProps {
@@ -10,13 +10,11 @@ interface HeaderProps {
   pendingCount?: number;
   staffUser?: StaffUser | null;
   onSignOut?: () => void;
-  onOpenStaffAdmin?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   staffUser = null,
   onSignOut,
-  onOpenStaffAdmin,
 }) => {
   return (
     <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-rose-100 shadow-xs">
@@ -45,16 +43,6 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="truncate">{staffUser.name || staffUser.email}</span>
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
-            {staffUser.role === 'admin' && onOpenStaffAdmin && (
-              <button
-                type="button"
-                onClick={onOpenStaffAdmin}
-                className="text-[11px] bg-slate-800 hover:bg-slate-700 text-emerald-300 hover:text-white px-2 py-0.5 rounded-lg border border-slate-700 font-medium flex items-center gap-1 transition-colors cursor-pointer"
-              >
-                <Users className="w-3 h-3" />
-                スタッフ承認
-              </button>
-            )}
             <button
               type="button"
               onClick={onSignOut}

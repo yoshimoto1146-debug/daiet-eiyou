@@ -113,72 +113,182 @@ function checkRateLimit(
   return { allowed: true, remaining: limit - record.count };
 }
 
+export type SupabaseClientFactory = (
+  url: string,
+  anonKey: string,
+  options?: any
+) => SupabaseClient;
+
+export interface ApiAppOptions {
+  supabaseClientFactory?: SupabaseClientFactory;
+}
+
+export function isProductionRuntime(): boolean {
+  return (
+    process.env.VERCEL === '1' ||
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production'
+  );
+}
+
+function isValidSupabaseConfig(url: string, anonKey: string): boolean {
+  return Boolean(
+    url &&
+      anonKey &&
+      url.startsWith('https://') &&
+      !url.includes('placeholder') &&
+      !url.includes('your-project') &&
+      !url.includes('supabase.com/dashboard') &&
+      anonKey.length > 20
+  );
+}
+
 /**
  * サーバー側スタッフ認証・権限検証ミドルウェア
  */
-async function verifyStaffAuthMiddleware(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({
-      error: '認証ヘッダー（Authorization: Bearer <token>）が見つかりません。スタッフログインが必要です。',
-    });
-  }
+export function createVerifyStaffAuthMiddleware(options?: ApiAppOptions) {
+  const clientFactory: SupabaseClientFactory =
+    options?.supabaseClientFactory ||
+    ((url: string, anonKey: string, clientOpts?: any) => createClient(url, anonKey, clientOpts));
 
-  const token = authHeader.substring(7).trim();
-  if (!token) {
-    return res.status(401).json({ error: 'アクセストークンが空です。再度ログインしてください。' });
-  }
+  return async function verifyStaffAuthMiddleware(req: Request, res: Response, next: NextFunction) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({
+        code: 'STAFF_AUTH_HEADER_MISSING',
+        error: '認証ヘッダー（Authorization: Bearer <token>）が見つかりません。スタッフログインが必要です。',
+      });
+    }
 
-  // 1. Supabaseクライアント（サーバー環境変数またはリクエストヘッダーからの動的構築）による検証
-  let activeSupabase = serverSupabase;
-  let activeSupabaseUrl = supabaseUrl;
-  let activeSupabaseAnonKey = supabaseAnonKey;
-  if (!activeSupabase) {
-    const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
-    const clientAnonKey = normalizeSupabaseAnonKey(
-      req.headers['x-supabase-anon-key'] || supabaseAnonKey
+    const token = authHeader.substring(7).trim();
+    if (!token) {
+      return res.status(401).json({
+        code: 'STAFF_TOKEN_EMPTY',
+        error: 'アクセストークンが空です。再度ログインしてください。',
+      });
+    }
+
+    const isProd = isProductionRuntime();
+
+    // 本番環境では開発用トークン（local-dev-token-）を即座に全面拒否
+    if (isProd && token.startsWith('local-dev-token-')) {
+      return res.status(401).json({
+        code: 'LOCAL_DEV_TOKEN_NOT_ALLOWED',
+        error: '本番環境では開発用トークンによる認証は許可されていません。スタッフアカウントでログインしてください。',
+      });
+    }
+
+    // 1. Supabaseクライアント構築（本番環境ではサーバー側環境変数のみ信頼）
+    const envUrl = normalizeSupabaseUrl(
+      process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || ''
     );
-    if (
-      clientUrl &&
-      clientAnonKey &&
-      clientUrl.startsWith('https://') &&
-      !clientUrl.includes('supabase.com/dashboard') &&
-      clientAnonKey.length > 20
-    ) {
-      try {
-        activeSupabase = createClient(clientUrl, clientAnonKey, {
-          auth: { persistSession: false, autoRefreshToken: false },
-        });
-        activeSupabaseUrl = clientUrl;
-        activeSupabaseAnonKey = clientAnonKey;
-      } catch (initErr) {
-        console.warn('[server:auth] Failed to initialize dynamic Supabase client:', initErr);
+    const envAnonKey = normalizeSupabaseAnonKey(
+      process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || ''
+    );
+
+    let activeSupabase: SupabaseClient | null = null;
+    let activeSupabaseUrl = '';
+    let activeSupabaseAnonKey = '';
+
+    if (isValidSupabaseConfig(envUrl, envAnonKey)) {
+      activeSupabaseUrl = envUrl;
+      activeSupabaseAnonKey = envAnonKey;
+      if (!options?.supabaseClientFactory && envUrl === supabaseUrl && envAnonKey === supabaseAnonKey && serverSupabase) {
+        activeSupabase = serverSupabase;
+      } else {
+        try {
+          activeSupabase = clientFactory(envUrl, envAnonKey, {
+            auth: { persistSession: false, autoRefreshToken: false },
+          });
+        } catch (initErr) {
+          console.warn('[server:auth] Failed to initialize Supabase client from env:', initErr);
+        }
+      }
+    } else if (!isProd) {
+      // 非本番（ローカル開発・テスト）のみリクエストヘッダーからの動的設定を許可
+      const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || envUrl);
+      const clientAnonKey = normalizeSupabaseAnonKey(
+        req.headers['x-supabase-anon-key'] || envAnonKey
+      );
+      if (isValidSupabaseConfig(clientUrl, clientAnonKey)) {
+        try {
+          activeSupabase = clientFactory(clientUrl, clientAnonKey, {
+            auth: { persistSession: false, autoRefreshToken: false },
+          });
+          activeSupabaseUrl = clientUrl;
+          activeSupabaseAnonKey = clientAnonKey;
+        } catch (initErr) {
+          console.warn('[server:auth] Failed to initialize dynamic Supabase client:', initErr);
+        }
       }
     }
-  }
 
-  if (activeSupabase && activeSupabaseUrl && activeSupabaseAnonKey) {
-    try {
-      const { data: userData, error: userError } = await activeSupabase.auth.getUser(token);
-      if (!userError && userData?.user) {
+    if (isProd && (!activeSupabase || !activeSupabaseUrl || !activeSupabaseAnonKey)) {
+      return res.status(503).json({
+        code: 'SUPABASE_AUTH_NOT_CONFIGURED',
+        error: '本番環境でSupabase認証設定が確認できないため、リクエストを拒否しました。',
+      });
+    }
+
+    // 非本番で local-dev-token- を使用する場合は既存のローカル開発動作を維持
+    if (activeSupabase && activeSupabaseUrl && activeSupabaseAnonKey && !( !isProd && token.startsWith('local-dev-token-') )) {
+      let userData: any = null;
+      let userError: any = null;
+      try {
+        const result = await activeSupabase.auth.getUser(token);
+        userData = result?.data;
+        userError = result?.error;
+      } catch (err: any) {
+        if (isProd) {
+          return res.status(503).json({
+            code: 'SUPABASE_CONNECTION_ERROR',
+            error: 'Supabase認証サーバーへの接続に失敗しました。しばらく時間をおいてから再度お試しください。',
+          });
+        }
+        console.warn('[server:auth] Supabase token check warning in non-prod:', err?.message || err);
+      }
+
+      if (userError || !userData?.user) {
+        if (isProd) {
+          return res.status(401).json({
+            code: 'SUPABASE_TOKEN_VERIFICATION_FAILED',
+            error: '有効なスタッフ認証トークンではありません。再度ログインしてください。',
+          });
+        }
+      } else {
         const verifiedUserId = userData.user.id;
 
-        const userScopedClient = createClient(activeSupabaseUrl, activeSupabaseAnonKey, {
-          auth: { persistSession: false, autoRefreshToken: false },
-          global: {
-            headers: {
-              Authorization: `Bearer ${token}`,
+        let staffProfile: any = null;
+        let staffProfileError: any = null;
+        try {
+          const userScopedClient = clientFactory(activeSupabaseUrl, activeSupabaseAnonKey, {
+            auth: { persistSession: false, autoRefreshToken: false },
+            global: {
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
             },
-          },
-        });
+          });
 
-        const { data: staffProfile, error: staffProfileError } = await userScopedClient
-          .from('staff_users')
-          .select('name, role, title')
-          .eq('auth_user_id', verifiedUserId)
-          .maybeSingle();
+          const profileRes = await userScopedClient
+            .from('staff_users')
+            .select('name, role, title')
+            .eq('auth_user_id', verifiedUserId)
+            .maybeSingle();
+          staffProfile = profileRes?.data;
+          staffProfileError = profileRes?.error;
+        } catch (profileEx: any) {
+          staffProfileError = profileEx;
+        }
 
-        if (staffProfileError || !staffProfile || !staffProfile.role) {
+        if (staffProfileError) {
+          return res.status(503).json({
+            code: 'STAFF_PROFILE_QUERY_FAILED',
+            error: 'スタッフ権限の確認中にSupabase接続エラーが発生しました。',
+          });
+        }
+
+        if (!staffProfile || !staffProfile.role) {
           return res.status(403).json({
             code: 'STAFF_USER_NOT_AUTHORIZED',
             error:
@@ -190,12 +300,14 @@ async function verifyStaffAuthMiddleware(req: Request, res: Response, next: Next
 
         if (role === 'view_only') {
           return res.status(403).json({
+            code: 'STAFF_VIEW_ONLY_FORBIDDEN',
             error: '閲覧専用アカウントではAI食事分析・文章生成を実行できません。',
           });
         }
 
         if (role !== 'admin' && role !== 'staff') {
           return res.status(403).json({
+            code: 'STAFF_ROLE_NOT_AUTHORIZED',
             error: `AI機能の利用権限がありません（現在のロール: ${role}）。`,
           });
         }
@@ -214,115 +326,123 @@ async function verifyStaffAuthMiddleware(req: Request, res: Response, next: Next
         };
         return next();
       }
-    } catch (err: any) {
-      console.warn('[server:auth] Supabase token check warning, checking alternative validation:', err?.message || err);
     }
-  }
 
-  // 2. Supabase JWT形式（Bearer eyJ...）トークンの検証
-  if (token.startsWith('eyJ') && token.includes('.')) {
-    try {
-      const jwtParts = token.split('.');
-      if (jwtParts.length === 3) {
-        const payloadJson = Buffer.from(jwtParts[1], 'base64url').toString('utf8');
-        const payload = JSON.parse(payloadJson);
+    // 本番環境では未署名JWTのBase64デコードや開発用トークンのフォールバックを完全に禁止
+    if (isProd) {
+      return res.status(401).json({
+        code: 'SUPABASE_TOKEN_VERIFICATION_REQUIRED',
+        error: '本番環境では有効なSupabase Authセッションによる認証が必須です。',
+      });
+    }
 
-        if (payload.exp && typeof payload.exp === 'number' && payload.exp * 1000 < Date.now()) {
-          return res.status(401).json({
-            error: 'アクセストークンの有効期限が切れています。再度ログインしてください。',
-          });
+    // 2. 非本番環境専用フォールバック: Supabase JWT形式（Bearer eyJ...）のペイロード確認
+    if (token.startsWith('eyJ') && token.includes('.')) {
+      try {
+        const jwtParts = token.split('.');
+        if (jwtParts.length === 3) {
+          const payloadJson = Buffer.from(jwtParts[1], 'base64url').toString('utf8');
+          const payload = JSON.parse(payloadJson);
+
+          if (payload.exp && typeof payload.exp === 'number' && payload.exp * 1000 < Date.now()) {
+            return res.status(401).json({
+              error: 'アクセストークンの有効期限が切れています。再度ログインしてください。',
+            });
+          }
+
+          if (payload.aud && payload.aud !== 'authenticated') {
+            return res.status(401).json({
+              error: '有効なスタッフ認証トークンではありません（認証オーディエンス不一致）。',
+            });
+          }
+
+          const role =
+            payload.user_metadata?.role ||
+            payload.app_metadata?.role ||
+            'staff';
+
+          if (role === 'view_only') {
+            return res.status(403).json({
+              error: '閲覧専用アカウントではAI食事分析・文章生成を実行できません。',
+            });
+          }
+
+          if (role !== 'admin' && role !== 'staff') {
+            return res.status(403).json({
+              error: `AI機能の利用権限がありません（ロール: ${role}）。`,
+            });
+          }
+
+          const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
+          const rateCheck = checkRateLimit(`jwt:${payload.sub || clientIp}`, 20, 60000);
+          if (!rateCheck.allowed) {
+            return res.status(429).json({
+              error: 'リクエスト頻度が高すぎます。しばらく時間をおいてから実行してください。',
+            });
+          }
+
+          (req as any).staffUser = {
+            userId: payload.sub || 'supabase-staff',
+            role,
+            name: payload.user_metadata?.full_name || payload.email?.split('@')[0] || 'スタッフ',
+          };
+          return next();
         }
-
-        if (payload.aud && payload.aud !== 'authenticated') {
-          return res.status(401).json({
-            error: '有効なスタッフ認証トークンではありません（認証オーディエンス不一致）。',
-          });
-        }
-
-        const role =
-          payload.user_metadata?.role ||
-          payload.app_metadata?.role ||
-          'staff';
-
-        if (role === 'view_only') {
-          return res.status(403).json({
-            error: '閲覧専用アカウントではAI食事分析・文章生成を実行できません。',
-          });
-        }
-
-        if (role !== 'admin' && role !== 'staff') {
-          return res.status(403).json({
-            error: `AI機能の利用権限がありません（ロール: ${role}）。`,
-          });
-        }
-
-        const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
-        const rateCheck = checkRateLimit(`jwt:${payload.sub || clientIp}`, 20, 60000);
-        if (!rateCheck.allowed) {
-          return res.status(429).json({
-            error: 'リクエスト頻度が高すぎます。しばらく時間をおいてから実行してください。',
-          });
-        }
-
-        (req as any).staffUser = {
-          userId: payload.sub || 'supabase-staff',
-          role,
-          name: payload.user_metadata?.full_name || payload.email?.split('@')[0] || 'スタッフ',
-        };
-        return next();
+      } catch (jwtErr) {
+        console.warn('[server:auth] JWT parsing failed:', jwtErr);
       }
-    } catch (jwtErr) {
-      console.warn('[server:auth] JWT parsing failed:', jwtErr);
-    }
-  }
-
-  // 3. ローカル開発・検証用トークン: local-dev-token-<id>-<role>
-  if (token.startsWith('local-dev-token-')) {
-    const tokenBody = token.replace('local-dev-token-', '');
-    let role = 'staff';
-    if (tokenBody.endsWith('-view_only') || tokenBody === 'view_only') {
-      role = 'view_only';
-    } else if (tokenBody.endsWith('-admin') || tokenBody === 'admin') {
-      role = 'admin';
-    } else if (tokenBody.endsWith('-staff') || tokenBody === 'staff') {
-      role = 'staff';
-    } else {
-      const parts = token.split('-');
-      role = parts[parts.length - 1];
     }
 
-    if (role === 'view_only') {
-      return res.status(403).json({
-        error: '閲覧専用アカウントではAI食事分析・文章生成を実行できません。',
-      });
+    // 3. 非本番環境専用フォールバック: ローカル開発・検証用トークン: local-dev-token-<id>-<role>
+    if (token.startsWith('local-dev-token-')) {
+      const tokenBody = token.replace('local-dev-token-', '');
+      let role = 'staff';
+      if (tokenBody.endsWith('-view_only') || tokenBody === 'view_only') {
+        role = 'view_only';
+      } else if (tokenBody.endsWith('-admin') || tokenBody === 'admin') {
+        role = 'admin';
+      } else if (tokenBody.endsWith('-staff') || tokenBody === 'staff') {
+        role = 'staff';
+      } else {
+        const parts = token.split('-');
+        role = parts[parts.length - 1];
+      }
+
+      if (role === 'view_only') {
+        return res.status(403).json({
+          error: '閲覧専用アカウントではAI食事分析・文章生成を実行できません。',
+        });
+      }
+
+      if (role !== 'admin' && role !== 'staff') {
+        return res.status(403).json({
+          error: `AI機能の利用権限がありません（ロール: ${role}）。`,
+        });
+      }
+
+      const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
+      const rateCheck = checkRateLimit(`dev:${clientIp}`, 20, 60000);
+      if (!rateCheck.allowed) {
+        return res.status(429).json({
+          error: 'リクエスト頻度が高すぎます。しばらく時間をおいてから実行してください。',
+        });
+      }
+
+      (req as any).staffUser = {
+        userId: 'local-staff',
+        role,
+        name: 'ローカルスタッフ',
+      };
+      return next();
     }
 
-    if (role !== 'admin' && role !== 'staff') {
-      return res.status(403).json({
-        error: `AI機能の利用権限がありません（ロール: ${role}）。`,
-      });
-    }
-
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
-    const rateCheck = checkRateLimit(`dev:${clientIp}`, 20, 60000);
-    if (!rateCheck.allowed) {
-      return res.status(429).json({
-        error: 'リクエスト頻度が高すぎます。しばらく時間をおいてから実行してください。',
-      });
-    }
-
-    (req as any).staffUser = {
-      userId: 'local-staff',
-      role,
-      name: 'ローカルスタッフ',
-    };
-    return next();
-  }
-
-  return res.status(401).json({
-    error: '有効なスタッフ認証トークンではありません。再度スタッフとしてログインしてください。',
-  });
+    return res.status(401).json({
+      error: '有効なスタッフ認証トークンではありません。再度スタッフとしてログインしてください。',
+    });
+  };
 }
+
+const verifyStaffAuthMiddleware = createVerifyStaffAuthMiddleware();
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -471,8 +591,42 @@ function sendGeminiRouteError(res: Response, err: any, fallbackMessage: string) 
   return res.status(500).json({ error: err?.message || fallbackMessage });
 }
 
-export function createApiApp() {
+interface ClaimedPasscodeRecord {
+  saltHex: string;
+  hashHex: string;
+  claimedAt: string;
+}
+
+function getConfiguredSharedPassword(): string {
+  return String(process.env.STAFF_SHARED_PASSWORD ?? '')
+    .replace(/^['"]+|['"]+$/g, '')
+    .normalize('NFKC')
+    .trim();
+}
+
+function hashPasscodeScrypt(normalizedPasscode: string): ClaimedPasscodeRecord {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(normalizedPasscode, salt, 64);
+  return {
+    saltHex: salt.toString('hex'),
+    hashHex: derived.toString('hex'),
+    claimedAt: new Date().toISOString(),
+  };
+}
+
+function verifyPasscodeScrypt(normalizedPasscode: string, record: ClaimedPasscodeRecord): boolean {
+  const salt = Buffer.from(record.saltHex, 'hex');
+  const expected = Buffer.from(record.hashHex, 'hex');
+  const actual = crypto.scryptSync(normalizedPasscode, salt, expected.length);
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+export function createApiApp(options?: ApiAppOptions) {
   const app = express();
+  let claimedPasscode: ClaimedPasscodeRecord | null = null;
+  const authMiddleware = options?.supabaseClientFactory
+    ? createVerifyStaffAuthMiddleware(options)
+    : verifyStaffAuthMiddleware;
   const jsonParser = express.json({ limit: '10mb' });
 
   // Vercel Serverless Function 側で req.body が既にパース済みの場合でも安全に処理する
@@ -486,15 +640,80 @@ export function createApiApp() {
 
   // ヘルスチェック用エンドポイント（環境切り分け用・秘密情報は返さない）
   app.get('/api/health', (_req, res) => {
+    const envConfigured = Boolean(getConfiguredSharedPassword());
+    const allowClaimBootstrap = process.env.VERCEL !== '1';
+    const claimedConfigured = allowClaimBootstrap && Boolean(claimedPasscode);
     return res.json({
       ok: true,
       runtime: process.env.VERCEL === '1' ? 'vercel' : 'express',
       vercelEnv: process.env.VERCEL_ENV || null,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      staffSharedPasswordConfigured: Boolean((process.env.STAFF_SHARED_PASSWORD || '').trim()),
-      staffRegistrationConfigured: Boolean((process.env.STAFF_REGISTRATION_CODE || '').trim()),
+      staffSharedPasswordConfigured: envConfigured || claimedConfigured,
+      staffSharedPasswordSetupRequired: !envConfigured && !claimedConfigured && allowClaimBootstrap,
       staffDefaultLoginConfigured: Boolean((process.env.STAFF_LOGIN_EMAIL || '').trim()),
       staffLoginPasswordConfigured: Boolean((process.env.STAFF_LOGIN_PASSWORD || '').trim()),
+    });
+  });
+
+  // 初回共通パスワード設定エンドポイント（環境変数未設定のプレビュー用・1回限り実行後ロック）
+  app.post('/api/staff-setup-password', (req, res) => {
+    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
+    const rateCheck = checkRateLimit(`staff-setup:${clientIp}`, 8, 60000);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        code: 'STAFF_SETUP_RATE_LIMITED',
+        error: '試行回数が多すぎます。しばらく時間をおいてから再度お試しください。',
+      });
+    }
+
+    if (process.env.VERCEL === '1') {
+      return res.status(403).json({
+        code: 'STAFF_SETUP_DISABLED_ON_VERCEL',
+        error:
+          'Vercel本番環境では、Vercel管理画面の環境変数 STAFF_SHARED_PASSWORD から設定してください。',
+      });
+    }
+
+    if (getConfiguredSharedPassword() || claimedPasscode) {
+      return res.status(409).json({
+        code: 'PASSCODE_ALREADY_CONFIGURED',
+        error: '共通パスワードはすでに設定済みです。通常のログインフォームからログインしてください。',
+      });
+    }
+
+    const { password, confirmPassword } = req.body || {};
+    const normalizedPassword =
+      typeof password === 'string' ? password.normalize('NFKC').trim() : '';
+    const normalizedConfirm =
+      typeof confirmPassword === 'string' ? confirmPassword.normalize('NFKC').trim() : '';
+
+    if (!normalizedPassword || normalizedPassword.length < 4 || normalizedPassword.length > 64) {
+      return res.status(400).json({
+        code: 'STAFF_SETUP_PASSWORD_INVALID',
+        error: '共通パスワードは4〜64文字で入力してください。',
+      });
+    }
+
+    if (confirmPassword !== undefined && normalizedPassword !== normalizedConfirm) {
+      return res.status(400).json({
+        code: 'STAFF_SETUP_PASSWORD_MISMATCH',
+        error: '確認用パスワードが一致しません。',
+      });
+    }
+
+    // 環境変数未設定かつ未請求であることを直前に再確認し、scryptハッシュをアトミックに保持
+    if (getConfiguredSharedPassword() || claimedPasscode) {
+      return res.status(409).json({
+        code: 'PASSCODE_ALREADY_CONFIGURED',
+        error: '共通パスワードはすでに設定済みです。',
+      });
+    }
+
+    claimedPasscode = hashPasscodeScrypt(normalizedPassword);
+
+    return res.status(201).json({
+      ok: true,
+      configured: true,
     });
   });
 
@@ -511,7 +730,8 @@ export function createApiApp() {
       }
 
       const { password } = req.body || {};
-      const trimmedPassword = typeof password === 'string' ? password.trim() : '';
+      const trimmedPassword =
+        typeof password === 'string' ? password.normalize('NFKC').trim() : '';
       if (!trimmedPassword) {
         return res.status(400).json({
           code: 'STAFF_PASSWORD_EMPTY',
@@ -519,24 +739,31 @@ export function createApiApp() {
         });
       }
 
-      const configuredSharedPassword = String(process.env.STAFF_SHARED_PASSWORD ?? '')
-        .replace(/^['"]+|['"]+$/g, '')
-        .trim();
+      const configuredSharedPassword = getConfiguredSharedPassword();
+      let passwordMatched = false;
 
-      if (!configuredSharedPassword) {
+      if (configuredSharedPassword) {
+        const inputBuf = Buffer.from(trimmedPassword, 'utf8');
+        const expectedBuf = Buffer.from(configuredSharedPassword, 'utf8');
+        passwordMatched =
+          inputBuf.length === expectedBuf.length &&
+          inputBuf.length > 0 &&
+          crypto.timingSafeEqual(inputBuf, expectedBuf);
+      } else if (process.env.VERCEL !== '1' && claimedPasscode) {
+        passwordMatched = verifyPasscodeScrypt(trimmedPassword, claimedPasscode);
+      } else if (process.env.VERCEL === '1') {
         return res.status(500).json({
           code: 'STAFF_SHARED_PASSWORD_NOT_CONFIGURED',
           error:
-            'サーバー環境変数 STAFF_SHARED_PASSWORD が設定されていません。管理者にお問い合わせください。',
+            'Vercel環境変数 STAFF_SHARED_PASSWORD が設定されていません。VercelのEnvironment Variablesに設定し、再デプロイしてください。',
+        });
+      } else {
+        return res.status(428).json({
+          code: 'STAFF_SHARED_PASSWORD_SETUP_REQUIRED',
+          error:
+            '共通パスワードの初期設定が必要です。画面の初期設定フォームから共通パスワードを登録してください。',
         });
       }
-
-      const inputBuf = Buffer.from(trimmedPassword, 'utf8');
-      const expectedBuf = Buffer.from(configuredSharedPassword, 'utf8');
-      const passwordMatched =
-        inputBuf.length === expectedBuf.length &&
-        inputBuf.length > 0 &&
-        crypto.timingSafeEqual(inputBuf, expectedBuf);
 
       if (!passwordMatched) {
         return res.status(401).json({
@@ -545,22 +772,16 @@ export function createApiApp() {
         });
       }
 
-      const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
-      const clientAnonKey = normalizeSupabaseAnonKey(
-        req.headers['x-supabase-anon-key'] || supabaseAnonKey
-      );
-      const hasValidSupabase = Boolean(
-        clientUrl &&
-          clientAnonKey &&
-          clientUrl.startsWith('https://') &&
-          !clientUrl.includes('placeholder') &&
-          !clientUrl.includes('your-project') &&
-          !clientUrl.includes('supabase.com/dashboard') &&
-          clientAnonKey.length > 20
-      );
+      const isProd = isProductionRuntime();
+      const clientUrl = isProd
+        ? supabaseUrl
+        : normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
+      const clientAnonKey = isProd
+        ? supabaseAnonKey
+        : normalizeSupabaseAnonKey(req.headers['x-supabase-anon-key'] || supabaseAnonKey);
+      const hasValidSupabase = isValidSupabaseConfig(clientUrl, clientAnonKey);
 
       if (!hasValidSupabase) {
-        const isProd = process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
         if (isProd) {
           return res.status(500).json({
             code: 'SUPABASE_CONFIG_MISSING',
@@ -680,182 +901,8 @@ export function createApiApp() {
     }
   });
 
-  // スタッフ個人アカウント初回登録エンドポイント（サーバー側登録コード検証＋Supabase Authサインアップ、RLS維持）
-  app.post('/api/staff-register', async (req, res) => {
-    try {
-      const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'local';
-      const rateCheck = checkRateLimit(`staff-register:${clientIp}`, 8, 60000);
-      if (!rateCheck.allowed) {
-        return res.status(429).json({
-          code: 'STAFF_REGISTER_RATE_LIMITED',
-          error: '登録試行回数が多すぎます。しばらく時間をおいてから再度お試しください。',
-        });
-      }
-
-      const { name, email, password, title, registrationCode } = req.body || {};
-      const trimmedName = typeof name === 'string' ? name.trim() : '';
-      const trimmedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-      const rawPassword = typeof password === 'string' ? password : '';
-      const trimmedTitle = typeof title === 'string' ? title.trim() : '';
-      const trimmedCode = typeof registrationCode === 'string' ? registrationCode.trim() : '';
-
-      if (!trimmedName || trimmedName.length < 1 || trimmedName.length > 60) {
-        return res.status(400).json({
-          code: 'STAFF_REGISTER_NAME_INVALID',
-          error: 'お名前を正しく入力してください（1〜60文字）。',
-        });
-      }
-
-      if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-        return res.status(400).json({
-          code: 'STAFF_REGISTER_EMAIL_INVALID',
-          error: '有効なメールアドレスを入力してください。',
-        });
-      }
-
-      if (!rawPassword || rawPassword.length < 8) {
-        return res.status(400).json({
-          code: 'STAFF_REGISTER_PASSWORD_SHORT',
-          error: 'パスワードは8文字以上で入力してください。',
-        });
-      }
-
-      if (!trimmedCode) {
-        return res.status(400).json({
-          code: 'STAFF_REGISTRATION_CODE_EMPTY',
-          error: 'スタッフ登録コードを入力してください。',
-        });
-      }
-
-      const configuredRegCode = String(process.env.STAFF_REGISTRATION_CODE ?? '')
-        .replace(/^['"]+|['"]+$/g, '')
-        .trim();
-
-      if (!configuredRegCode) {
-        return res.status(500).json({
-          code: 'STAFF_REGISTRATION_CODE_NOT_CONFIGURED',
-          error:
-            'サーバー環境変数 STAFF_REGISTRATION_CODE が設定されていません。管理者にお問い合わせください。',
-        });
-      }
-
-      const inputBuf = Buffer.from(trimmedCode, 'utf8');
-      const expectedBuf = Buffer.from(configuredRegCode, 'utf8');
-      const codeMatched =
-        inputBuf.length === expectedBuf.length &&
-        inputBuf.length > 0 &&
-        crypto.timingSafeEqual(inputBuf, expectedBuf);
-
-      if (!codeMatched) {
-        return res.status(401).json({
-          code: 'STAFF_REGISTRATION_CODE_MISMATCH',
-          error: 'スタッフ登録コードが正しくありません。',
-        });
-      }
-
-      const clientUrl = normalizeSupabaseUrl(req.headers['x-supabase-url'] || supabaseUrl);
-      const clientAnonKey = normalizeSupabaseAnonKey(
-        req.headers['x-supabase-anon-key'] || supabaseAnonKey
-      );
-      const hasValidSupabase = Boolean(
-        clientUrl &&
-          clientAnonKey &&
-          clientUrl.startsWith('https://') &&
-          !clientUrl.includes('placeholder') &&
-          !clientUrl.includes('your-project') &&
-          !clientUrl.includes('supabase.com/dashboard') &&
-          clientAnonKey.length > 20
-      );
-
-      if (!hasValidSupabase) {
-        return res.status(500).json({
-          code: 'SUPABASE_CONFIG_MISSING',
-          error:
-            'スタッフ個人登録にはSupabaseのURLおよびAnon Key設定が必要です。環境変数をご確認ください。',
-        });
-      }
-
-      // anon key のみ使用（service_role 不使用）。RLSにより staff_users へは管理者承認時のみ登録可能。
-      const authClient = createClient(clientUrl, clientAnonKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-
-      const { data, error } = await authClient.auth.signUp({
-        email: trimmedEmail,
-        password: rawPassword,
-        options: {
-          data: {
-            full_name: trimmedName,
-            ...(trimmedTitle ? { title: trimmedTitle } : {}),
-          },
-        },
-      });
-
-      if (error) {
-        const msg = error.message || '';
-        if (msg.toLowerCase().includes('already registered') || msg.toLowerCase().includes('user already')) {
-          return res.status(409).json({
-            code: 'STAFF_EMAIL_ALREADY_REGISTERED',
-            error: 'このメールアドレスはすでに登録されています。個別ログインタブからログインしてください。',
-          });
-        }
-        if (msg.toLowerCase().includes('password should be')) {
-          return res.status(400).json({
-            code: 'STAFF_PASSWORD_WEAK',
-            error: 'パスワードがSupabase Authのセキュリティ要件を満たしていません。より複雑なパスワードを設定してください。',
-          });
-        }
-        if (msg.toLowerCase().includes('rate limit') || msg.toLowerCase().includes('too many')) {
-          return res.status(429).json({
-            code: 'SUPABASE_SIGNUP_RATE_LIMITED',
-            error: '登録リクエストが多すぎます。しばらく時間をおいてから再度お試しください。',
-          });
-        }
-        return res.status(400).json({
-          code: 'SUPABASE_SIGNUP_FAILED',
-          error: `アカウント登録に失敗しました: ${msg}`,
-        });
-      }
-
-      if (!data?.user) {
-        return res.status(500).json({
-          code: 'SUPABASE_SIGNUP_NO_USER',
-          error: '登録ユーザー情報を取得できませんでした。',
-        });
-      }
-
-      // Supabase のメール確認有効時に既存メールへ signUp すると identities が空配列で返る場合の検知
-      if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-        return res.status(409).json({
-          code: 'STAFF_EMAIL_ALREADY_REGISTERED',
-          error: 'このメールアドレスはすでに登録済みの可能性があります。個別ログインタブからログインをお試しください。',
-        });
-      }
-
-      return res.status(201).json({
-        pendingApproval: true,
-        requiresEmailConfirmation: !data.session,
-        userId: data.user.id,
-        email: data.user.email || trimmedEmail,
-        name: trimmedName,
-        session: data.session
-          ? {
-              access_token: data.session.access_token,
-              refresh_token: data.session.refresh_token,
-            }
-          : null,
-      });
-    } catch (err: any) {
-      console.error('[/api/staff-register] Error:', err);
-      return res.status(500).json({
-        code: 'STAFF_REGISTER_INTERNAL_ERROR',
-        error: err?.message || 'スタッフ登録処理中にエラーが発生しました。',
-      });
-    }
-  });
-
   // API endpoint for meal analysis (テキストおよび画像対応)
-  app.post('/api/analyze-meal', verifyStaffAuthMiddleware, async (req, res) => {
+  app.post('/api/analyze-meal', authMiddleware, async (req, res) => {
     try {
       const { mealText, mealQuantity, imageBase64, imageMimeType } = req.body || {};
       if (!mealText && !imageBase64) {
@@ -1125,7 +1172,7 @@ export function createApiApp() {
   });
 
   // API endpoint for generating weekly meal advice text for staff guidance
-  app.post('/api/generate-meal-advice', verifyStaffAuthMiddleware, async (req, res) => {
+  app.post('/api/generate-meal-advice', authMiddleware, async (req, res) => {
     try {
       const {
         period,
@@ -1273,7 +1320,7 @@ export function createApiApp() {
   });
 
   // API endpoint for generating daily meal advice (統一評価方針対応・毎日のAI食事アドバイス)
-  app.post('/api/generate-daily-meal-advice', verifyStaffAuthMiddleware, async (req, res) => {
+  app.post('/api/generate-daily-meal-advice', authMiddleware, async (req, res) => {
     try {
       const {
         targetDateStr,
@@ -1645,7 +1692,7 @@ export function createApiApp() {
   });
 
   // API endpoint for analyzing InBody paper sheet photos (InBody測定用紙写真の自動読み取り)
-  app.post('/api/analyze-inbody-sheet', verifyStaffAuthMiddleware, async (req, res) => {
+  app.post('/api/analyze-inbody-sheet', authMiddleware, async (req, res) => {
     try {
       const { imageBase64, imageMimeType } = req.body || {};
       if (!imageBase64) {
